@@ -25,6 +25,8 @@
     2026-12-07 - 首版
     2026-12-08 - 模型：请求指定 > 服务端配置的默认（[chat] headless_model）；
                  思考档位缺省取该模型在知识库界面的默认档位
+    2026-12-11 - 服务端默认模型改按角色名配置（[chat] headless_model_preset），
+                 模型 id 随网关档案走；本类的行为不变（收到的仍是一个模型 id）
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 from __future__ import annotations
@@ -200,7 +202,8 @@ class HeadlessTurnService:
 
     ``chat_service`` / ``session_service`` 由构造函数注入，便于测试替换假对象；
     生产环境复用 WS 端点的进程级 ``ChatService`` 单例与 REST 端点的会话服务。
-    ``default_model`` 是调用方没指定模型时用的模型（config.toml ``[chat] headless_model``），
+    ``default_model`` 是调用方没指定模型时用的模型 id（路由按 config.toml
+    ``[chat] headless_model_preset`` 指的角色、在当前网关下解析出来的），
     思考档位随之取该模型在知识库界面的默认档；不传则沿用后台默认档（``agent_model_preset``）。
     """
 

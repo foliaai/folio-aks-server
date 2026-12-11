@@ -15,6 +15,8 @@
     2026-12-07 - 首版
     2026-12-08 - 请求可带 model；没带时用服务端配置的默认模型，
                  thinking_level 缺省改为取该模型在知识库界面的默认档位
+    2026-12-11 - 服务端默认模型改按角色名配置（[chat] headless_model_preset），
+                 模型 id 随网关档案走
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 from __future__ import annotations
@@ -42,7 +44,8 @@ class TurnRunRequest(BaseModel):
         max_length=255,
         description=(
             "本轮对话用的模型（知识库界面 /api/chat/models 清单里的 id）；"
-            "None 表示用服务端配置的默认模型（config.toml [chat] headless_model）"
+            "None 表示用服务端配置的默认模型（config.toml [chat] headless_model_preset "
+            "指向的角色在当前网关下的模型）"
         ),
     )
     thinking_level: Optional[str] = Field(

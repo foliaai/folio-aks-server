@@ -27,6 +27,9 @@
     9. **请求覆盖**：请求里的 ``model`` / ``thinking_level`` 优先于配置和模型默认档位。
     10. **清单外兜底**：模型不在清单里 → 退回后台默认档；清单拿不到 → 照常使用。
     11. **_model_info 读清单**：在清单里 / 不在 / 清单为空 / 清单报错 四种情况。
+    12. **默认模型按角色名配置**（12-11）：config.toml 只写角色名，同一个角色在不同网关
+        下解析出各自的模型 id；没配、配错、角色没绑定模型时返回 None（沿用后台默认档）。
+    13. **真实配置**：角色在两个网关档案里都绑定了模型，config.toml 不再写死模型 id。
 
     运行::
         uv run python test/service/chat/test_headless_turn.py
@@ -740,6 +743,161 @@ async def test_model_info_reads_the_registry_catalog() -> bool:
 
 
 # ============================================================
+# Test 12–13: 默认模型按角色名配置
+# （12-11：config.toml [chat] headless_model_preset 只写角色名，模型 id 随网关档案走，
+#  各环境的代码与 config.toml 完全相同）
+# ============================================================
+
+
+class _FakeConfigManager:
+    """只回答默认模型解析会问的两件事：[chat] 段、LLM 角色"""
+
+    def __init__(self, chat: Dict[str, Any], presets: Dict[str, Dict[str, Any]]) -> None:
+        self._chat, self._presets = chat, presets
+
+    def get_section(self, name: str) -> Dict[str, Any]:
+        return self._chat if name == "chat" else {}
+
+    def get_llm_preset(self, name: str) -> Optional[Dict[str, Any]]:
+        return self._presets.get(name)
+
+    def get_llm_presets(self) -> Dict[str, Dict[str, Any]]:
+        return dict(self._presets)
+
+
+def _use_default_model_config(chat: Dict[str, Any], presets: Dict[str, Any], gateway: str) -> Any:
+    """把配置与网关换成给定的一份；返回还原函数"""
+    import api.routers.chat.turns as turns_mod
+    import src.client.llm.client as client_mod
+    import src.utils.config_manager as config_manager_mod
+
+    saved = (
+        config_manager_mod.get_config_manager,
+        turns_mod.get_config_manager,
+        client_mod._proxy_defaults,
+    )
+    fake = _FakeConfigManager(chat, presets)
+    config_manager_mod.get_config_manager = lambda: fake
+    turns_mod.get_config_manager = lambda: fake
+    client_mod._proxy_defaults = lambda: {"gateway_type": gateway}
+
+    def restore() -> None:
+        (
+            config_manager_mod.get_config_manager,
+            turns_mod.get_config_manager,
+            client_mod._proxy_defaults,
+        ) = saved
+
+    return restore
+
+
+async def test_default_model_follows_the_gateway_profile() -> bool:
+    _hr("Test 12 · 默认模型按角色名配置：同一个角色在不同网关下解析出各自的模型 id")
+    import api.routers.chat.turns as turns_mod
+    import src.client.llm.client as client_mod
+
+    model_lake = {
+        "headless": {"model": "deepseek/deepseek-v4.1-flash"},
+        "fast": {"model": "qwen/qwen3.7-flash"},
+    }
+    litellm = {
+        "headless": {"model": "deepseek-v4-flash"},
+        "fast": {"model": "qwen3.7-flash"},
+    }
+    cases = [
+        ("ModelNexus", "model_lake", model_lake, "headless", "openai/deepseek/deepseek-v4.1-flash"),
+        ("LiteLLM Proxy", "litellm", litellm, "headless", "litellm_proxy/deepseek-v4-flash"),
+        ("换成别的角色", "model_lake", model_lake, "fast", "openai/qwen/qwen3.7-flash"),
+    ]
+    for label, gateway, presets, role, expected in cases:
+        restore = _use_default_model_config({"headless_model_preset": role}, presets, gateway)
+        try:
+            got = turns_mod._default_model()  # noqa: SLF001
+        finally:
+            restore()
+        if got != expected:
+            _fail(f"{label}: 期望 {expected}，实际 {got}")
+            return False
+
+    # 角色在档案里有段落、但没写 model（空字典的角色 ConfigManager 当作不存在，不算这种情况）
+    unbound = {"headless": {"temperature": 0.5}}
+    falls_back = [
+        ("没配角色", {}, model_lake),
+        ("配成空白", {"headless_model_preset": "   "}, model_lake),
+        ("角色不存在", {"headless_model_preset": "no-such-role"}, model_lake),
+        ("角色没绑定模型", {"headless_model_preset": "headless"}, unbound),
+    ]
+    for label, chat, presets in falls_back:
+        restore = _use_default_model_config(chat, presets, "model_lake")
+        try:
+            got = turns_mod._default_model()  # noqa: SLF001
+        finally:
+            restore()
+        if got is not None:
+            _fail(f"{label}: 应返回 None（沿用后台默认档），实际 {got!r}")
+            return False
+
+    restore = _use_default_model_config({}, model_lake, "model_lake")
+    try:
+        client_mod.resolve_preset_model("no-such-role")
+        _fail("resolve_preset_model 对不存在的角色应抛 ValueError")
+        return False
+    except ValueError as e:
+        if "fast" not in str(e):
+            _fail(f"报错里应列出可用角色: {e}")
+            return False
+    finally:
+        restore()
+    restore = _use_default_model_config({}, unbound, "model_lake")
+    try:
+        client_mod.resolve_preset_model("headless")
+        _fail("resolve_preset_model 对没绑定 model 的角色应抛 ValueError")
+        return False
+    except ValueError as e:
+        if "未绑定" not in str(e):
+            _fail(f"报错应说明没绑定 model: {e}")
+            return False
+    finally:
+        restore()
+
+    _ok("同一个角色随网关解析出各自的模型 id；配不上时返回 None；换算函数的报错可读")
+    return True
+
+
+async def test_headless_role_is_bound_in_both_profiles() -> bool:
+    _hr("Test 13 · 真实配置：角色在两个网关档案里都绑定了模型，且不再写死模型 id")
+    import toml
+
+    import api.routers.chat.turns as turns_mod
+    from src.client.llm.client import resolve_preset_model
+    from src.utils.config_profile import CONFIG_ROOT
+
+    chat = toml.load(CONFIG_ROOT / "config.toml").get("chat") or {}
+    role = str(chat.get("headless_model_preset") or "").strip()
+    if not role:
+        _fail("config.toml [chat] 应配置 headless_model_preset")
+        return False
+    if "headless_model" in chat:
+        _fail("config.toml [chat] 不应再出现写死模型 id 的 headless_model")
+        return False
+    for profile in ("litellm", "model_lake"):
+        presets = toml.load(CONFIG_ROOT / "profiles" / profile / "models.toml").get("presets") or {}
+        model = str((presets.get(role) or {}).get("model") or "").strip()
+        if not model:
+            _fail(f"档案 {profile} 的 [presets.{role}] 没有绑定 model")
+            return False
+
+    # 当前环境的真实解析：与直接按角色换算的结果一致，且是带网关前缀的模型 id
+    real = turns_mod._default_model()  # noqa: SLF001
+    expected = resolve_preset_model(role)
+    if real != expected or "/" not in str(real):
+        _fail(f"当前环境下解析出的默认模型不对: {real!r}（应为 {expected!r}）")
+        return False
+    _ok(f"角色 {role} 在两个档案里都绑定了模型；当前环境解析出 {real}")
+    return True
+
+
+# ============================================================
 # 主入口
 # ============================================================
 
@@ -761,6 +919,8 @@ def main() -> int:
         ("request_overrides_the_configured_default", test_request_overrides_the_configured_default),
         ("model_missing_from_the_catalog_falls_back", test_model_missing_from_the_catalog_falls_back),
         ("model_info_reads_the_registry_catalog", test_model_info_reads_the_registry_catalog),
+        ("default_model_follows_the_gateway_profile", test_default_model_follows_the_gateway_profile),
+        ("headless_role_is_bound_in_both_profiles", test_headless_role_is_bound_in_both_profiles),
     ]
     results: List[tuple] = []
     for name, fn in tests:

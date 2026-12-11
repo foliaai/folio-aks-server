@@ -287,14 +287,14 @@ use_redis = true
 agent_model_preset = "fast"
 # 异步起标题用的 preset（首轮结束后调用 1 次，性价比优先）
 title_model_preset = "fast"
-# 一次性对话轮（POST /api/chat/turns，首页的知识子 agent 在用）默认用的模型。
+# 一次性对话轮（POST /api/chat/turns，首页的知识子 agent 在用）默认用的模型，写角色名。
 # 由 api/routers/chat/turns.py 读取；调用方在请求里带 model 时以请求为准。
-# 取值是 /api/chat/models 清单里的模型字符串；留空 = 沿用 agent_model_preset。
-# 不用 agent_model_preset 的原因：它的 qwen3.7-flash 调 skeleton 后约六成会把章节编号
-# 写成 [sN] 当引用，前端渲染不了；deepseek-v4.1-flash 不这样（2026-12-08 对照实验）。
-# 各环境网关的模型名不同，换环境时要改成那边的 id；
-# 不在清单里时会退回 agent_model_preset 并打 WARNING。
-headless_model = "openai/deepseek/deepseek-v4.1-flash"
+# 具体模型在当前档案 models.toml 的 [presets.headless]（config/profiles/<网关>/）——
+# 所以这一份配置在各环境完全相同，换网关不用改这里；留空 = 沿用 agent_model_preset。
+# 不直接用 agent_model_preset 的原因：它的 qwen3.7-flash 调 skeleton 后约六成会把章节编号
+# 写成 [sN] 当引用，前端渲染不了；deepseek 的 flash 档不这样（2026-12-08 对照实验）。
+# 角色解析出的模型不在 /api/chat/models 清单里时，退回 agent_model_preset 并打 WARNING。
+headless_model_preset = "headless"
 # 用户从前端 /api/chat/models 选了具体 model 时，作为采样参数模板的 preset
 # （temperature / max_tokens / extra_params 取自该 preset，
 #  model 字段被前端选定的字符串覆盖；思考强度由前端 thinking_level 逐轮传入）

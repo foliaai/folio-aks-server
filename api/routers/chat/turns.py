@@ -20,6 +20,8 @@
 @Modify History:
     2026-12-07 - 首版
     2026-12-08 - 调用方没带 model 时用 config.toml [chat] headless_model
+    2026-12-11 - 默认模型改按角色名配置（[chat] headless_model_preset），模型 id 随网关档案走，
+                各环境代码相同
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 from __future__ import annotations
@@ -50,9 +52,23 @@ _turn_service: Optional[HeadlessTurnService] = None
 
 
 def _default_model() -> Optional[str]:
-    """一次性对话轮的默认模型（config.toml ``[chat] headless_model``）；没配或配成空白返回 None"""
-    raw = (get_config_manager().get_section("chat") or {}).get("headless_model")
-    return str(raw or "").strip() or None
+    """一次性对话轮的默认模型：``[chat] headless_model_preset`` 写的角色在当前网关下的模型 id。
+
+    角色名到模型 id 的换算跟配置档案走（config/profiles/<网关>/models.toml），所以代码与
+    config.toml 在各环境相同。没配角色、角色没绑定模型或解析失败都返回 None——沿用后台
+    默认档（``agent_model_preset``），不让接口起不来。
+    """
+    chat = get_config_manager().get_section("chat") or {}
+    preset = str(chat.get("headless_model_preset") or "").strip()
+    if not preset:
+        return None
+    try:
+        from src.client.llm.client import resolve_preset_model
+
+        return resolve_preset_model(preset) or None
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"一次性对话轮的默认模型解析不了，沿用后台默认档: preset={preset}, {e}")
+        return None
 
 
 def _get_service() -> HeadlessTurnService:
