@@ -361,8 +361,19 @@ def _build_service(
         title_service=title_svc,
         config=ChatServiceConfig(),
     )
-    # 注入 fake client
-    service._client_cache["fast"] = fake_llm  # noqa: SLF001
+    # 注入 fake client。缓存键必须与 ChatService._get_llm_client 一致（preset::<名称>）：
+    # 键写错时假客户端永远不会被命中，测试会悄悄改用真实模型——这里加一道硬保险杜绝这种情况。
+    service._client_cache["preset::fast"] = fake_llm  # noqa: SLF001
+
+    def _guarded_getter(*, model=None, model_preset=None) -> Any:
+        key = f"model::{model}" if model else f"preset::{model_preset or service._cfg.agent_model_preset}"
+        if key not in service._client_cache:  # noqa: SLF001
+            raise AssertionError(
+                f"测试试图创建真实 LLM 客户端（{key}）：请把对应的假客户端放进 _client_cache"
+            )
+        return service._client_cache[key]  # noqa: SLF001
+
+    service._get_llm_client = _guarded_getter  # noqa: SLF001
     return service, sess_svc, title_svc, retrieve_svc, fake_llm, repo
 
 
