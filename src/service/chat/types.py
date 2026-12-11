@@ -208,6 +208,13 @@ class ChatRequest(BaseModel):
             "驱动的探索式对话）"
         ),
     )
+    skip_title: bool = Field(
+        False,
+        description=(
+            "是否跳过首轮后的后台起标题；程序化调用（如一次性对话轮接口）"
+            "每次都是新会话首轮，置 True 可省掉一次起标题的模型调用"
+        ),
+    )
     enable_route_plan: Optional[bool] = Field(
         None,
         description=(

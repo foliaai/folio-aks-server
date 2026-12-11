@@ -1405,7 +1405,7 @@ class ChatService:
             logger.warning(f"touch session 失败: {e}")
 
         # ---- 9) 后台异步起标题（仅首轮） ----
-        if is_first_turn and assistant_msg_ids:
+        if is_first_turn and assistant_msg_ids and not request.skip_title:
             try:
                 # 取首条 assistant 文本作为助手回复输入
                 first_asst_text = await self._fetch_first_assistant_text(
