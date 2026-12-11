@@ -67,7 +67,7 @@ def test_budgeter_breakdown_sums_to_used() -> None:
     ))
     parts = sum(
         report.breakdown[k]
-        for k in ("system", "skills", "tools_schema", "summary", "history", "user")
+        for k in ("system", "tools_schema", "summary", "history", "user")
     )
     assert report.used_tokens == parts
     assert report.reserved_output > 0
@@ -82,30 +82,6 @@ class _Msg:
     def __init__(self, role: str, content: str) -> None:
         self.role = role
         self.content = content
-
-
-def test_skills_split_out_of_system_prompt() -> None:
-    cat = ModelContextCatalog(long_context_path=LONG_CTX)
-    budgeter = ContextBudgeter(catalog=cat, threshold_ratio=0.9)
-    skills = "## 可用技能\n" + ("- skill-alpha: 用于测试的技能条目\n" * 40)
-    base = dict(
-        model="litellm_proxy/deepseek-v4-flash",
-        history=[],
-        user_message="",
-        reserved_output_tokens=8192,
-    )
-    without = budgeter.evaluate(ContextBudgetInput(
-        system_prompt="你是知识库助手。" * 20 + skills, **base,
-    ))
-    with_split = budgeter.evaluate(ContextBudgetInput(
-        system_prompt="你是知识库助手。" * 20 + skills, skills_block=skills, **base,
-    ))
-    # 拆分不改变总量，只把 skills 从 system 里挪出来
-    assert with_split.used_tokens == without.used_tokens
-    assert with_split.breakdown["skills"] > 0
-    assert with_split.breakdown["system"] == (
-        without.breakdown["system"] - with_split.breakdown["skills"]
-    )
 
 
 def test_summary_split_out_of_history() -> None:

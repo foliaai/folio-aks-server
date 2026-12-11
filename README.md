@@ -29,9 +29,8 @@
 - **多格式解析**：PDF / PPT / Word 经 LibreOffice 转 PDF 后走 MinerU 2.0，保留真实 bbox；JSON / CSV 内联解析；Excel / TXT / Markdown / 图片为 stub。
 - **多粒度索引**：chunk 向量、section 向量、section 摘要、file 摘要、atomic QA、知识图谱（SPO / Tag）分别落 Milvus 不同集合，自底向上两级摘要。
 - **LLM 路由检索**：LLM₁ 规划路由 → 并行多路召回（语义 6 路 + 词法 3 路 + 导航 4 路）→ 跨粒度对齐 → 融合 → Rerank；高置信 atomic QA 置顶（不短路），依据 chunk 不进精排。
-- **Agentic 对话**：WebSocket 流式 + 会话管理 + 模型选择器；LLM 可调用 `search_knowledge_base` / `drill_down` / `roll_up` / `skeleton` / `context_window` / `grep_chunks` / `read_image_chunks` / `skills` 等工具自主查证。
+- **Agentic 对话**：WebSocket 流式 + 会话管理 + 模型选择器；LLM 可调用 `search_knowledge_base` / `drill_down` / `roll_up` / `skeleton` / `context_window` / `grep_chunks` / `read_image_chunks` 等工具自主查证。
 - **bbox 溯源**：Word/PPT 转换 PDF 持久化到 MinIO，`/raw` `/preview` 默认下发转换 PDF，前端按 MinerU 0~1000 归一化坐标叠加高亮框。
-- **Skill 技能系统**：可声明式注册的复用提示/工具集，对话中通过 `@skill` 调用。
 - **统一模型网关**：所有 LLM / Embedding / Reranker 走 self-hosted LiteLLM Proxy，多 provider（OpenAI / DeepSeek / GLM / Qwen / Gemini / Anthropic …）统一路由、统一计费。
 
 ### 🛠️ Deployment Options
@@ -87,8 +86,7 @@ agentic_knowledge_system/
 │   ├── service/                     # 业务编排
 │   │   ├── knowledge/               # index / query / retrieve / move / delete / preview
 │   │   ├── chat/                    # 会话 / 标题 / chunk enrich / tools
-│   │   ├── memory/                  # Memory 知识库
-│   │   └── skill/                   # 技能注册
+│   │   └── memory/                  # Memory 知识库
 │   ├── client/                      # mineru / llm(LiteLLM) / embedding(BGE-M3) / reranker
 │   └── db/                          # milvus / mongodb / mysql / neo4j / redis / kafka / storage(MinIO)
 ├── config/                          # config.toml / components.json / 模型白名单
@@ -175,7 +173,7 @@ Server → { type: "token", ... } / { type: "tool_call", name: "drill_down", ...
          { type: "citation", chunk_id: "...", page_index: 3, bbox: [...] } / { type: "done" }
 ```
 
-可用工具：`search_knowledge_base` · `read_chunks` · `drill_down` · `roll_up` · `skeleton` · `context_window` · `grep_chunks` · `read_image_chunks` · `skills`（见 `src/service/chat/tools/handlers/`）。
+可用工具：`search_knowledge_base` · `read_chunks` · `drill_down` · `roll_up` · `skeleton` · `context_window` · `grep_chunks` · `read_image_chunks`（见 `src/service/chat/tools/handlers/`）。
 
 ---
 
@@ -186,7 +184,7 @@ Server → { type: "token", ... } / { type: "tool_call", name: "drill_down", ...
 - **组件策略设计**：[文档解析设计](docs/组件策略设计/文档解析设计.md) · [检索溯源方案设计](docs/组件策略设计/检索溯源方案设计.md) · [文本分块设计](docs/组件策略设计/文本分块设计.md)
 - **通用文件知识库**：[索引高性能架构](docs/通用文件和工作空间文件知识库/通用文件索引高性能架构设计.md) · [多路检索召回](docs/通用文件和工作空间文件知识库/通用文件多路检索召回设计.md) · [高级语义索引召回](docs/通用文件和工作空间文件知识库/通用文件高级语义索引召回设计.md) · [多数据源格式适配](docs/通用文件和工作空间文件知识库/通用文件多数据源格式适配设计.md) · [工作空间与 Agent 交互](docs/通用文件和工作空间文件知识库/工作空间与agent交互设计.md) · [召回 Skills 设计](docs/通用文件和工作空间文件知识库/Agentic知识库召回Skills设计.md)
 - **Memory 知识库**：[memory 与上下文工程](docs/memory知识库/memory与上下文工程设计.md) · [高性能架构](docs/memory知识库/memory索引高性能架构设计.md) · [高级语义检索召回](docs/memory知识库/memory高级语义检索召回设计.md) · [多消息类型适配](docs/memory知识库/memory多消息类型适配设计.md) · [memory 工具设计](docs/memory知识库/memory工具设计.md)
-- **特殊功能**：[知识库对话设计](docs/特殊功能设计/知识库对话设计.md) · [Skill 技能系统](docs/特殊功能设计/Skill技能系统设计方案.md) · [PDF 文件翻译](docs/特殊功能设计/pdf文件翻译设计.md)
+- **特殊功能**：[知识库对话设计](docs/特殊功能设计/知识库对话设计.md) · [PDF 文件翻译](docs/特殊功能设计/pdf文件翻译设计.md)
 - **运维**：[删除与异步清理设计](docs/API设计/删除与异步清理设计.md) · [Scripts 目录](scripts/README.md) · [Splitter 模块](src/index/common_file_extract/splitter/README.md)
 
 ---

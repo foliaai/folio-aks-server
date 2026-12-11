@@ -7,7 +7,6 @@ requires-python = ">=3.13"
 dependencies = [
     "aiohttp>=3.13.3",
     "aiokafka[lz4]>=0.13.0",
-    "skill-core>=0.2.3",
     "beanie>=2.0.1,<2.1.0",
     "cryptography",
     "deepagents>=0.5.1",
@@ -44,7 +43,6 @@ url = "https://pypi.tuna.tsinghua.edu.cn/simple"
 default = true
 
 [tool.uv.sources]
-skill-core = { path = "third_party/skill_core-0.2.3-py3-none-any.whl" }
 # 本地开发用 wheel 快照；auth-core 仓库打 tag 后可换 git 依赖：
 #   folio-auth-core = { git = "https://github.com/foliaai/folio-auth-core.git", tag = "v0.1.0" }
 folio-auth-core = { path = "third_party/folio_auth_core-0.1.0-py3-none-any.whl" }

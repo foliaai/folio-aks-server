@@ -244,15 +244,6 @@ class ChatRequest(BaseModel):
             "仅当 folder_id（请求或 session 级）非空时有意义。"
         ),
     )
-    forced_skill_names: Optional[List[str]] = Field(
-        None,
-        description=(
-            "Slash 显式召唤的技能名列表（如 ['/research-report'] 触发时传 ['research-report']）。"
-            "被指定的技能正文会注入到 *当轮 user 消息尾部*（而非 system prompt），"
-            "使 system prompt 保持稳定前缀、提升缓存命中率，模型必定遵循。"
-            "停用或不存在的技能会被跳过。"
-        ),
-    )
 
     # 含 ``model`` 字段，需要解除 Pydantic v2 的保护命名空间
     model_config = ConfigDict(extra="ignore", protected_namespaces=())
@@ -314,28 +305,6 @@ class ChatTurnContext(BaseModel):
             "scope_kind='kb' 时为空（不限制）；scope_kind='folder' 时为该 folder "
             "（含子目录，由 include_subfolders 决定）下所有文档去重后的 ID 列表。"
             "navigation 工具组依此做硬校验拒绝越界 document_id"
-        ),
-    )
-
-    skills_index: str = Field(
-        "",
-        description=(
-            "技能索引文本块（Level 0，SkillRegistry.build_index() 生成），已嵌入 "
-            "system_prompt；单独保留一份供上下文用量按 Skills 分项统计。"
-        ),
-    )
-    forced_skills_block: str = Field(
-        "",
-        description=(
-            "Slash 显式召唤技能的正文块（已解析），注入到当轮 *给 LLM 的* user "
-            "消息最末尾；无显式技能时为空串。由 ChatService._build_forced_skills_block 生成。"
-        ),
-    )
-    forced_skill_names: List[str] = Field(
-        default_factory=list,
-        description=(
-            "Slash 显式召唤且成功解析的技能名列表；供 build_index(exclude_names=…) "
-            "与 system explicit_skills_override 使用。"
         ),
     )
 

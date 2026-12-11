@@ -127,13 +127,6 @@ class ChatRequestPayload(BaseModel):
             "请求级临时覆盖 include_subfolders；None 表示沿用 session 默认"
         ),
     )
-    forced_skill_names: Optional[List[str]] = Field(
-        None,
-        description=(
-            "Slash 显式召唤的技能名列表（注入到当轮 user 消息尾部，非 system "
-            "prompt）；None 表示无显式技能"
-        ),
-    )
 
     # 含 ``model`` 字段，需要解除 Pydantic v2 的保护命名空间
     model_config = ConfigDict(extra="ignore", protected_namespaces=())

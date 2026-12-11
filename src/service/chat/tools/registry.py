@@ -31,8 +31,6 @@ AGENT_ENABLED_TOOLS: Sequence[str] = (
     "roll_up",
     "read_chunks",
     "read_image_chunks",
-    "skills_list",
-    "skill_view",
 )
 """Agent 模式固定启用的工具集；system prompt 渲染与上下文计量共用同一真相源。"""
 

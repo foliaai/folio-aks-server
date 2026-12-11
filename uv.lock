@@ -43,7 +43,6 @@ dependencies = [
     { name = "python-multipart" },
     { name = "redis", extra = ["hiredis"] },
     { name = "requests" },
-    { name = "skill-core" },
     { name = "sqlalchemy" },
     { name = "toml" },
     { name = "uvicorn" },
@@ -79,7 +78,6 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.22" },
     { name = "redis", extras = ["hiredis"], specifier = ">=7.1.0" },
     { name = "requests", specifier = ">=2.32.5" },
-    { name = "skill-core", path = "third_party/skill_core-0.2.3-py3-none-any.whl" },
     { name = "sqlalchemy", specifier = ">=2.0.45" },
     { name = "toml", specifier = ">=0.10.2" },
     { name = "uvicorn", specifier = ">=0.41.0" },
@@ -2847,26 +2845,6 @@ source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
 sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/94/e7/b2c673351809dca68a0e064b6af791aa332cf192da575fd474ed7d6f16a2/six-1.17.0.tar.gz", hash = "sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81", size = 34031, upload-time = "2024-12-04T17:35:28.174Z" }
 wheels = [
     { url = "https://pypi.tuna.tsinghua.edu.cn/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl", hash = "sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274", size = 11050, upload-time = "2024-12-04T17:35:26.475Z" },
-]
-
-[[package]]
-name = "skill-core"
-version = "0.2.3"
-source = { path = "third_party/skill_core-0.2.3-py3-none-any.whl" }
-dependencies = [
-    { name = "loguru" },
-    { name = "pyyaml" },
-    { name = "sqlalchemy" },
-]
-wheels = [
-    { filename = "skill_core-0.2.3-py3-none-any.whl", hash = "sha256:42139c6e1f843732e5aae0f81b10158feb15fabbe607c0fd4af515f58ab8c7a5" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "loguru", specifier = ">=0.7.3" },
-    { name = "pyyaml", specifier = ">=6.0" },
-    { name = "sqlalchemy", specifier = ">=2.0.0" },
 ]
 
 [[package]]

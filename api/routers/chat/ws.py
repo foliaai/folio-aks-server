@@ -176,7 +176,6 @@ async def _run_chat_turn(
         mentions=payload.mentions,
         folder_id=payload.folder_id,
         include_subfolders=payload.include_subfolders,
-        forced_skill_names=payload.forced_skill_names,
     )
 
     service = _get_chat_service()

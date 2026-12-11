@@ -56,7 +56,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Set, Tuple
 
 from loguru import logger
 
@@ -495,27 +495,6 @@ class ChatService:
                 "document_count": len(scope_document_ids),
                 "knowledge_base_ids": list(session.knowledge_base_ids or []),
             }
-        # ===== 技能索引注入（system prompt，稳定前缀）=====
-        _skills_index: Optional[str] = None
-        # Slash 显式召唤的技能正文：注入到当轮 user turn（见 chat_stream），
-        # 而非 system prompt——避免污染稳定前缀、提升 KV cache 命中率。
-        _forced_skills_block: str = ""
-        _resolved_forced_skill_names: List[str] = []
-        try:
-            from src.service.skill.registry_singleton import get_registry
-            _reg = get_registry()
-            _forced_skills_block, _resolved_forced_skill_names = (
-                self._build_forced_skills_block(
-                    request.forced_skill_names, _reg,
-                )
-            )
-            _exclude_skills = frozenset(_resolved_forced_skill_names)
-            _skills_index = _reg.build_index(
-                set(_enabled_tools),
-                exclude_names=_exclude_skills if _exclude_skills else None,
-            )
-        except Exception as e:
-            logger.warning(f"技能索引构建失败（不影响对话）: {e}")
 
         sys_prompt = (
             request.custom_system_prompt
@@ -523,8 +502,6 @@ class ChatService:
             or build_chat_system_prompt(
                 enabled_tools=_enabled_tools,
                 scope=scope_dict,
-                skills_index=_skills_index,
-                explicit_skill_names=_resolved_forced_skill_names,
             )
         )
 
@@ -585,9 +562,6 @@ class ChatService:
             folder_label=folder_label,
             include_subfolders=effective_include_subfolders,
             scope_document_ids=scope_document_ids,
-            skills_index=_skills_index or "",
-            forced_skills_block=_forced_skills_block,
-            forced_skill_names=_resolved_forced_skill_names,
         )
 
     def _resolve_folder_document_ids(
@@ -890,54 +864,6 @@ class ChatService:
             return None
         return {"text": "\n\n".join(parts), "chunk_count": len(result.items)}
 
-    @staticmethod
-    def _build_forced_skills_block(
-        forced_skill_names: Optional[List[str]],
-        registry: Any,
-    ) -> tuple[str, List[str]]:
-        """把 Slash 显式召唤的技能正文拼成注入当轮 user turn 的「显式技能」块。
-
-        - 注入到 *给 LLM 的* user 消息**最末尾**（而非 system prompt），使 system prompt
-          保持稳定前缀、提升 KV cache 命中率（Cursor 式 slash 指令即注入 user turn）。
-        - 停用 / 不存在的技能静默跳过；无有效技能时返回 ``("", [])``。
-
-        Args:
-            forced_skill_names: 前端 `/` 选中的技能名列表。
-            registry: SkillRegistry 单例（有 ``get(name) -> Skill | None``）。
-
-        Returns:
-            ``(block_text, resolved_names)`` — block 为注入 user 的文本；resolved_names
-            为成功解析的技能名（供 build_index 剔除与 system override）。
-        """
-        if not forced_skill_names:
-            return "", []
-
-        parts: List[str] = []
-        resolved: List[str] = []
-        for name in forced_skill_names:
-            try:
-                skill = registry.get(name)
-            except Exception:  # noqa: BLE001
-                skill = None
-            if skill is not None:
-                resolved.append(name)
-                parts.append(f"## 技能：{name}\n\n{skill.body}")
-        if not parts:
-            return "", []
-
-        block = (
-            "\n\n---\n"
-            "【显式技能 / 最高优先级】\n"
-            "本条消息通过 \"/\" 显式调用了以下技能。请把它们的完整 Procedure 与 "
-            "Verification 作为本轮最高优先级要求，严格遵循：\n\n"
-            "- 已注入的技能**无需**再 `skill_view` 加载同名技能；"
-            "Level-2 模板（如 templates/report.html）按需 `skill_view(path=…)`。\n"
-            "- 技能要求的结构化长文 / 完整 HTML 交付物不受 system「保持简洁」约束。\n"
-            "- 取证阶段按技能 Procedure；证据满足技能要求后再停止工具并输出最终交付物。\n\n"
-            + "\n\n".join(parts)
-        )
-        return block, resolved
-
     async def _build_references_block(
         self,
         references: List[Dict[str, Any]],
@@ -1223,11 +1149,10 @@ class ChatService:
             mentions=getattr(request, "mentions", None),
             knowledge_base_ids=ctx.knowledge_base_ids,
         )
-        # 顺序：用户原文 → @ 引用资料块 → 显式技能块（/ 召唤，置于最末尾以强化 recency）。
+        # 顺序：用户原文 → @ 引用资料块。
         user_message_for_llm = (
             ctx.query
             + await self._build_references_block(references, alias_map=alias_map)
-            + ctx.forced_skills_block
         )
 
         budgeter = self._get_context_budgeter()
@@ -1235,8 +1160,8 @@ class ChatService:
             client.model,
             preset_max_tokens=self._cfg.max_completion_tokens,
         )
-        # 计入本轮完整请求：system（含技能索引）+ 工具 schema + 历史 +
-        # 给 LLM 的 user 副本（含 @ 引用块与显式技能块）。
+        # 计入本轮完整请求：system + 工具 schema + 历史 +
+        # 给 LLM 的 user 副本（含 @ 引用块）。
         budget_report = budgeter.evaluate(
             ContextBudgetInput(
                 model=client.model,
@@ -1245,7 +1170,6 @@ class ChatService:
                 user_message=user_message_for_llm,
                 tools_schema=agent_tools_schema(),
                 reserved_output_tokens=reserved,
-                skills_block=ctx.skills_index,
             )
         )
         est_tokens = budget_report.used_tokens
@@ -1293,7 +1217,7 @@ class ChatService:
         seed_hits: List[ChunkItem] = []
 
         # ---- 7) 组装首轮 messages ----
-        # user 副本（原文 + @ 引用块 + 显式技能块）已在 §4 预算计量前定稿。
+        # user 副本（原文 + @ 引用块）已在 §4 预算计量前定稿。
         # 组装首轮 messages（seed_hits 现恒空，参考片段注入由 Agent 工具循环按需触发）
         # （compose_chat_messages 内部处理格式化 + alias 替换）
         messages: List[Dict[str, Any]] = compose_chat_messages(
@@ -1334,7 +1258,6 @@ class ChatService:
             scope_label=ctx.folder_id,
             enable_route_planner=ctx.enable_route_plan,
         )
-
         assistant_msg_ids: List[str] = []
         tool_msg_ids: List[str] = []
 
