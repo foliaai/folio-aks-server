@@ -2,7 +2,7 @@
 # -*- coding: UTF-8 -*-
 """ContextBudgeter ── 完整请求 token 预算器
 
-计量对象：system + history + user(+mentions/skills) + tools schema + reserved_output。
+计量对象：system + history + user(+mentions) + tools schema + reserved_output。
 超 soft_limit 时由调用方触发压缩 / 截断 tool 输出；硬超窗抛 ``ContextOverflowError``。
 
 token 估算统一走 ``_heuristic_count``（中英文字符比经验值），不再依赖任何 tokenizer。
@@ -42,8 +42,6 @@ class ContextBudgetInput:
     user_message: str = ""
     tools_schema: Optional[Sequence[Dict[str, Any]]] = None
     reserved_output_tokens: int = 8192
-    skills_block: str = ""
-    """``system_prompt`` 内嵌的技能索引原文；单独计量并从 system 分项中扣除。"""
 
 
 @dataclass
@@ -189,7 +187,6 @@ class ContextBudgeter:
 
         breakdown: Dict[str, int] = {
             "system": 0,
-            "skills": 0,
             "tools_schema": 0,
             "summary": 0,
             "history": 0,
@@ -197,25 +194,12 @@ class ContextBudgeter:
             "reserved_output": reserved,
         }
 
-        # system（技能索引嵌在其中，下一步拆出并扣除）
+        # system
         if inp.system_prompt:
             breakdown["system"] = self._count_messages(
                 [{"role": "system", "content": inp.system_prompt}],
                 model=inp.model,
             )
-
-        # skills：技能索引由 SkillRegistry.build_index() 生成后拼进 system_prompt。
-        # 单列一项便于观测，并从 system 扣除，保证分项加和恒等于 used。
-        if inp.skills_block.strip():
-            n = _count_text_tokens(
-                inp.skills_block,
-                model=inp.model,
-                catalog=self._catalog,
-                safety_factor=self._heuristic_safety_factor,
-            )
-            n = min(n, breakdown["system"])
-            breakdown["skills"] = n
-            breakdown["system"] -= n
 
         # history：拆成 summary（持久化上下文摘要）与 history（原始对话）
         if inp.history:
@@ -233,7 +217,7 @@ class ContextBudgeter:
                     continue
                 breakdown[key] = self._count_messages(msgs, model=inp.model)
 
-        # user：调用方传入的是**给 LLM 的 user 副本**，已含 @ 引用块与显式技能块
+        # user：调用方传入的是**给 LLM 的 user 副本**，已含 @ 引用块
         if inp.user_message:
             breakdown["user"] = self._count_messages(
                 [{"role": "user", "content": inp.user_message}],
@@ -248,7 +232,7 @@ class ContextBudgeter:
 
         used = sum(
             breakdown[k]
-            for k in ("system", "skills", "tools_schema", "summary", "history", "user")
+            for k in ("system", "tools_schema", "summary", "history", "user")
         )
         # 展示口径与 Cursor 对齐：用满窗口做分母，reserved_output 不计入 used。
         # 压缩触发仍走 soft_limit（= max_context - reserved_output），保证请求
@@ -286,7 +270,7 @@ class ContextBudgeter:
         真实用量，而不必从 ChatMessage 反向重建。
 
         分项按 role 归并：所有 system 消息（含摘要注入）计入 ``system``，
-        其余计入 ``history``；``skills`` / ``summary`` / ``user`` 在此口径下
+        其余计入 ``history``；``summary`` / ``user`` 在此口径下
         无法拆分，保持为 0 以维持 ``breakdown`` 结构一致。
         """
         spec = self._catalog.resolve(model)
@@ -298,7 +282,6 @@ class ContextBudgeter:
 
         breakdown: Dict[str, int] = {
             "system": 0,
-            "skills": 0,
             "tools_schema": 0,
             "summary": 0,
             "history": 0,

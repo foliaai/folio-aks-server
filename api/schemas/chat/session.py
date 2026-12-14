@@ -272,7 +272,6 @@ class ContextStatusBreakdown(BaseModel):
     """上下文用量分项。"""
 
     system: int = 0
-    skills: int = 0
     tools_schema: int = 0
     summary: int = 0
     history: int = 0

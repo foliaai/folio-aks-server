@@ -104,29 +104,8 @@ DEFAULT_CHAT_SYSTEM = """\
 - 历史对话与当前 user 消息会按时间序排在你面前；当上文已涉及某主题时，请保持术语一致。
 - tool 消息（role=tool）是上一轮你的工具调用返回的真实结果，可信。
 
-{skills_index}{explicit_skills_override}{custom_addendum}\
+{custom_addendum}\
 """
-
-
-EXPLICIT_SKILLS_OVERRIDE_TEMPLATE = """\
-
-## 本轮显式技能模式
-
-用户已通过 "/" 指定技能：{skill_names}（完整指令见当轮 user 消息末尾）。本轮：
-
-- 最终回答必须完整执行上述技能的 Procedure 与 Verification；
-- system 中的「保持简洁」「直接回答」仅适用于中间说明，**不适用于**技能规定的交付物；
-- 「何时停止检索」以技能 Procedure 的取证要求为准，而非 generic 三条件；
-- 勿用普通问答格式替代技能规定的输出形态（如 HTML 调研报告）。
-"""
-
-
-def _build_explicit_skills_override(names: Sequence[str]) -> str:
-    """渲染显式技能 override 块；无显式技能时返回空串。"""
-    if not names:
-        return ""
-    skill_list = "、".join(f"`{n}`" for n in names)
-    return EXPLICIT_SKILLS_OVERRIDE_TEMPLATE.format(skill_names=skill_list)
 
 
 def build_chat_system_prompt(
@@ -135,8 +114,6 @@ def build_chat_system_prompt(
     enabled_tools: Optional[Sequence[str]] = None,
     custom_addendum: Optional[str] = None,
     scope: Optional[dict] = None,
-    skills_index: Optional[str] = None,
-    explicit_skill_names: Optional[Sequence[str]] = None,
 ) -> str:
     """构造对话（Agent 工具循环）的 system prompt。
 
@@ -159,15 +136,6 @@ def build_chat_system_prompt(
             ``kind == "kb"`` 或 ``scope is None`` 时不渲染 scope 块（保持
             与历史 KB 会话提示完全一致），仅 folder 模式会注入"## 当前范围"
             告知 LLM。
-        skills_index: 技能索引文本块（Level 0），由 SkillRegistry.build_index() 生成。
-            仅 mode='agent'（或 'plan'）时注入；None 或空串时不渲染。
-
-            注意：Slash 显式召唤（forced_skill_names）的技能**不再**注入 system
-            prompt，而是由 ChatService 注入到当轮 user 消息尾部（见
-            ``ChatService._build_forced_skills_block``），以避免污染稳定前缀、
-            提升 KV cache 命中率。
-        explicit_skill_names: Slash 显式召唤且已成功解析的技能名列表。
-            非空时在 system 中注入短 override，并配合 ``build_index(exclude_names=…)``。
     """
     desc = (
         tools_description
@@ -176,15 +144,10 @@ def build_chat_system_prompt(
     )
     addendum = (custom_addendum or "").strip()
     custom_block = f"\n## 自定义规范\n\n{addendum}\n" if addendum else ""
-    skills_block = (skills_index or "").strip()
-    skills_section = f"\n{skills_block}\n" if skills_block else ""
-    explicit_override = _build_explicit_skills_override(list(explicit_skill_names or []))
 
     return DEFAULT_CHAT_SYSTEM.format(
         scope_summary=_format_scope_summary(scope),
         tools_description=desc or "(本会话未启用导航工具)",
-        skills_index=skills_section,
-        explicit_skills_override=explicit_override,
         custom_addendum=custom_block,
     )
 
@@ -306,16 +269,6 @@ _TOOL_BRIEF: dict = {
         "`mode`：`literal` 子串 / `regex` 正则 / `boolean` 布尔式。"
         "返回 alias（`c1`…）与命中 snippet；全文用 `read_chunks`；`document_id` 可限定单篇。"
     ),
-    "skills_list": (
-        "- **skills_list(category=None)**：列出当前可用技能（仅 name + description）。"
-        "需要某技能的完整指令时用 `skill_view(name)` 加载。"
-        "`category` 可选按类别过滤。"
-    ),
-    "skill_view": (
-        "- **skill_view(name, path=None)**：加载某个技能的完整指令（Level 1）。"
-        "传 `path` 可加载其附带参考文件（Level 2，如 `templates/report-outline.md`）。"
-        "当技能索引中的 description 与当前任务相关时，**必须**先用本工具加载完整指令再作答。"
-    ),
 }
 
 
@@ -334,7 +287,5 @@ def _auto_tools_description(enabled_tools: Sequence[str]) -> str:
 
 __all__ = [
     "DEFAULT_CHAT_SYSTEM",
-    "EXPLICIT_SKILLS_OVERRIDE_TEMPLATE",
     "build_chat_system_prompt",
-    "_build_explicit_skills_override",
 ]

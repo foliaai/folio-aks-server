@@ -123,7 +123,6 @@ def test_system_prompt() -> bool:
     if (
         "{tools_description}" in base
         or "{custom_addendum}" in base
-        or "{explicit_skills_override}" in base
     ):
         _fail("槽位未替换")
         return False
