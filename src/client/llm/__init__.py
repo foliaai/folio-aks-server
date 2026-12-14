@@ -14,6 +14,7 @@
     - ``create_llm_client_from_preset``：从 ``config/config.toml``
       → ``[llm.presets.<name>]`` 读取配置；``api_base`` / ``api_key`` 默认
       回落到 ``.env`` 的 ``MODEL_GATEWAY_*`` / ``LITELLM_PROXY_*``。
+    - ``resolve_preset_model``：只做其中的「角色名 → 当前网关的模型 id」，不建客户端。
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 from src.client.llm.client import (
@@ -23,6 +24,7 @@ from src.client.llm.client import (
     create_llm_client,
     create_llm_client_from_model,
     create_llm_client_from_preset,
+    resolve_preset_model,
 )
 from src.client.llm.registry import (
     LLMModelInfo,
@@ -60,6 +62,7 @@ __all__ = [
     "_REASONING_UNSET",
     "create_llm_client",
     "create_llm_client_from_preset",
+    "resolve_preset_model",
     "create_llm_client_from_model",
     "BaseThinkingAdapter",
     "DefaultThinkingAdapter",

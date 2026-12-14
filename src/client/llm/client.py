@@ -592,6 +592,42 @@ def create_llm_client_from_model(
     )
 
 
+def resolve_preset_model(preset_name: str) -> str:
+    """角色名 → 当前网关下可直接调用的模型 id（与 ``create_llm_client_from_preset`` 同一次换算）。
+
+    ``[llm.presets.<role>].model`` 写的是档案里的模型名；这里按 ``MODEL_GATEWAY_TYPE``
+    补上网关前缀（LiteLLM Proxy → ``litellm_proxy/``，ModelNexus → ``openai/``），
+    得到的字符串与 ``/api/chat/models`` 清单里的 ``id`` 同形。只要模型 id、不要客户端的
+    调用方用它（如一次性对话轮的默认模型）。只查配置，不访问网络。
+
+    Raises:
+        ValueError: 角色未配置，或配了但没绑定 ``model``。
+    """
+    from src.utils.config_manager import get_config_manager
+
+    p = get_config_manager().get_llm_preset(preset_name)
+    if not p:
+        presets = get_config_manager().get_llm_presets()
+        available = ", ".join(sorted(presets.keys())) or "(empty)"
+        raise ValueError(f"未知 LLM preset '{preset_name}'，可用: {available}")
+
+    raw_model = p.get("model")
+    if not raw_model:
+        from src.utils.config_profile import resolve_config_profile
+        raise ValueError(
+            f"LLM preset '{preset_name}' 未绑定 model，"
+            f"请在 config/profiles/{resolve_config_profile()}/models.toml 的 [presets] 中配置"
+        )
+    gw_type = _proxy_defaults().get("gateway_type", "litellm")
+    routable_model = _ensure_gateway_routable(raw_model, gw_type)
+    if routable_model != raw_model:
+        logger.debug(
+            f"resolve_preset_model[{preset_name}]: "
+            f"'{raw_model}' → '{routable_model}' (gateway={gw_type})"
+        )
+    return routable_model
+
+
 def create_llm_client_from_preset(preset_name: str) -> LLMClient:
     """从 ``config/config.toml`` 的 ``[llm.presets.<preset_name>]`` 构造客户端。
 
@@ -617,26 +653,8 @@ def create_llm_client_from_preset(preset_name: str) -> LLMClient:
 
     cm = get_config_manager()
     p = cm.get_llm_preset(preset_name)
-    if not p:
-        presets = cm.get_llm_presets()
-        available = ", ".join(sorted(presets.keys())) or "(empty)"
-        raise ValueError(f"未知 LLM preset '{preset_name}'，可用: {available}")
-
-    raw_model = p.get("model")
-    if not raw_model:
-        from src.utils.config_profile import resolve_config_profile
-        raise ValueError(
-            f"LLM preset '{preset_name}' 未绑定 model，"
-            f"请在 config/profiles/{resolve_config_profile()}/models.toml 的 [presets] 中配置"
-        )
-    proxy = _proxy_defaults()
-    gw_type = proxy.get("gateway_type", "litellm")
-    routable_model = _ensure_gateway_routable(raw_model, gw_type)
-    if routable_model != raw_model:
-        logger.debug(
-            f"create_llm_client_from_preset[{preset_name}]: "
-            f"'{raw_model}' → '{routable_model}' (gateway={gw_type})"
-        )
+    # 角色存不存在、有没有绑定 model、网关前缀归一，都在这一步（抛 ValueError）
+    routable_model = resolve_preset_model(preset_name)
 
     # pi 档位 → 厂商原生 reasoning_effort 字符串（模型不支持思考时返回 None）
     default_reasoning_effort: Optional[str] = None

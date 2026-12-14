@@ -34,6 +34,18 @@ max_tokens = 65536
 timeout = 90
 thinking_level = "low"
 
+# 一次性对话轮（POST /api/chat/turns，首页的知识子 agent 查知识库）的默认模型，
+# 由 config.toml [chat] headless_model_preset 引用（model_lake 档案里同一个角色绑的是
+# deepseek v4.1-flash）。这一轮只取 model：采样与思考档位按用户在知识库界面选了它时的
+# 模板走。不用 fast 的 qwen3.7-flash——它调 skeleton 后约六成会把章节编号写成 [sN]
+# 当引用（2026-12-08 对照实验）
+[presets.headless]
+model = "deepseek-v4-flash"
+temperature = 0.5
+max_tokens = 65536
+timeout = 90
+thinking_level = "low"
+
 [presets.pro]
 model = "glm-5.2"
 temperature = 0.5

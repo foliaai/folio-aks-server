@@ -684,19 +684,16 @@ class ChatSessionService:
         return compressed
 
     @staticmethod
-    def _rebuild_system_prompt_for_status(session: Any) -> tuple[str, str]:
+    def _rebuild_system_prompt_for_status(session: Any) -> str:
         """重建"若现在发一轮"的 system prompt，用于 context-status 计量。
 
-        返回 ``(system_prompt, skills_index)``——技能索引已嵌在 prompt 内，
-        单独回传一份供 Skills 分项扣除。
-
-        与 ``ChatService._merge_turn_config`` 的构造对齐：会话自定义提示词优先，
-        否则按 Agent 固定工具集 + folder scope + 技能索引渲染。folder 的
-        ``document_count`` 不在此解析（仅影响一行文本），按 0 估。
+        与 ``ChatService._resolve_turn_context`` 的构造对齐：会话自定义提示词优先，
+        否则按 Agent 固定工具集 + folder scope 渲染。folder 的 ``document_count``
+        不在此解析（仅影响一行文本），按 0 估。
         """
         custom = getattr(session, "system_prompt", None)
         if custom:
-            return str(custom), ""
+            return str(custom)
 
         from src.prompts.chat import build_chat_system_prompt
         from src.service.chat.tools.registry import AGENT_ENABLED_TOOLS
@@ -717,24 +714,14 @@ class ChatSessionService:
                 ),
             }
 
-        skills_index = None
         try:
-            from src.service.skill.registry_singleton import get_registry
-
-            skills_index = get_registry().build_index(set(AGENT_ENABLED_TOOLS))
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"context-status 技能索引构建失败（忽略）: {e}")
-
-        try:
-            prompt = build_chat_system_prompt(
+            return build_chat_system_prompt(
                 enabled_tools=AGENT_ENABLED_TOOLS,
                 scope=scope,
-                skills_index=skills_index,
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"context-status system prompt 重建失败: {e}")
-            return "", ""
-        return prompt, (skills_index or "")
+            return ""
 
     async def get_context_status(
         self,
@@ -743,7 +730,6 @@ class ChatSessionService:
         user_id: str,
         system_prompt: str = "",
         tools_schema: Optional[List[Dict[str, Any]]] = None,
-        skills_block: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """计算会话当前上下文用量（供 REST context-status）。
 
@@ -781,17 +767,12 @@ class ChatSessionService:
             except Exception:  # noqa: BLE001
                 model = session.model_preset or cfg.agent_model_preset
 
-        rebuilt_skills = ""
         if not system_prompt:
             try:
-                system_prompt, rebuilt_skills = (
-                    self._rebuild_system_prompt_for_status(session)
-                )
+                system_prompt = self._rebuild_system_prompt_for_status(session)
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"context-status 重建 system prompt 失败: {e}")
                 system_prompt = ""
-        if skills_block is None:
-            skills_block = rebuilt_skills
         if tools_schema is None:
             from src.service.chat.tools.registry import agent_tools_schema
 
@@ -815,7 +796,6 @@ class ChatSessionService:
                 user_message="",
                 tools_schema=tools_schema,
                 reserved_output_tokens=reserved,
-                skills_block=skills_block or "",
             )
         )
 
@@ -856,7 +836,6 @@ class ChatSessionService:
             "counting": report.counting,
             "breakdown": {
                 "system": report.breakdown.get("system", 0),
-                "skills": report.breakdown.get("skills", 0),
                 "tools_schema": report.breakdown.get("tools_schema", 0),
                 "summary": report.breakdown.get("summary", 0),
                 "history": report.breakdown.get("history", 0),

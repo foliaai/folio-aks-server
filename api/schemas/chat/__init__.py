@@ -29,6 +29,12 @@ from api.schemas.chat.session import (
     ToolCallItem,
     TokenUsageItem,
 )
+from api.schemas.chat.turn import (
+    TurnRunRequest,
+    TurnRunResult,
+    TurnRunStats,
+    TurnRunUsage,
+)
 
 __all__ = [
     "ChatSessionCreateRequest",
@@ -47,4 +53,8 @@ __all__ = [
     "TokenUsageItem",
     "ChatModelItem",
     "ChatModelListResponse",
+    "TurnRunRequest",
+    "TurnRunResult",
+    "TurnRunStats",
+    "TurnRunUsage",
 ]
