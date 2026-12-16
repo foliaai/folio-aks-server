@@ -1,4 +1,6 @@
-FROM python:3.13-slim
+# 基础镜像锁 digest：镜像加速站对漂移 tag 的旧 digest 会 404（2026-12-16 prd/JP 部署事故根因），
+# 升级基础镜像时换这里的 digest
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 WORKDIR /app
 
