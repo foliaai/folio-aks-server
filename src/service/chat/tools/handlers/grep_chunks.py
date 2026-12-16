@@ -119,6 +119,7 @@ def _build_filters(
         filters.document_id = document_id.strip()
     elif kit.scope_document_ids:
         filters.document_ids = list(kit.scope_document_ids)
+    filters.documents_by_kb = kit.documents_by_kb
     # grep 直接调 ExactMatch / BooleanSearch，不走 RetrieveService，得自己排除墓碑
     return exclude_deleted(filters)
 
@@ -174,12 +175,11 @@ async def _enrich_chunk_items(
         return
     from src.service.chat.chunk_enricher import enrich_chunks
 
-    kb_id = kit.knowledge_base_ids[0] if kit.knowledge_base_ids else None
     try:
         meta_map = await enrich_chunks(
             items,
             user_id=kit.user_id,
-            knowledge_base_id=kb_id,
+            knowledge_base_ids=kit.knowledge_base_ids,
         )
     except Exception as e:  # noqa: BLE001
         logger.warning(f"grep_chunks enrich 失败: {e}")
@@ -191,6 +191,8 @@ async def _enrich_chunk_items(
             continue
         if not item.document_id and meta.document_id:
             item.document_id = meta.document_id
+        if not item.knowledge_base_id and meta.knowledge_base_id:
+            item.knowledge_base_id = meta.knowledge_base_id
         if not item.section_id and meta.section_id:
             item.section_id = meta.section_id
 

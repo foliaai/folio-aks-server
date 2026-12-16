@@ -87,6 +87,7 @@ def _get_service() -> HeadlessTurnService:
 # ============================================================
 
 
+@router.post("/turns/scoped", summary="支持行内范围与严格资料模式的对话轮（旧版本返回 404）")
 @router.post("/turns", summary="一次性对话轮（SSE）")
 async def run_turn(
     body: TurnRunRequest,

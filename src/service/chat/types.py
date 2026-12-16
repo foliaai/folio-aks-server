@@ -160,6 +160,8 @@ class ChatRequest(BaseModel):
     session_id: str = Field(..., description="会话 ID（必须已存在）")
     user_id: str = Field(..., description="发起请求的用户 ID（权限校验）")
     query: str = Field(..., min_length=1, description="本轮用户输入")
+    inline_knowledge: bool = False
+    strict_knowledge: bool = False
 
     # 请求级覆盖（None → 用 ChatSession 默认）
     mode: Optional[str] = Field(
@@ -259,6 +261,8 @@ class ChatTurnContext(BaseModel):
     session_id: str
     user_id: str
     query: str
+    documents_by_kb: dict[str, list[str]] = Field(default_factory=dict)
+    source_files: dict[str, dict[str, str]] = Field(default_factory=dict)
 
     mode: str
     """会话交互模式（agent / plan 等）"""

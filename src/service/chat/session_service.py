@@ -39,6 +39,7 @@ from __future__ import annotations
 import uuid
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+from fastapi import HTTPException
 from loguru import logger
 
 from src.db.mongodb.models.conversation.chat_message import ChatMessage
@@ -46,6 +47,7 @@ from src.db.mongodb.repositories.conversation import chat_message_repo
 from src.db.mysql.connection.factory import get_mysql_manager
 from src.db.mysql.models.conversation.chat_session import ChatSession
 from src.db.mysql.repositories.conversation import chat_session_repo
+from src.service.knowledge.kb_access import resolve_kb_scope
 
 
 def generate_session_id() -> str:
@@ -135,7 +137,7 @@ class ChatSessionService:
         # 个人库时代靠 Milvus user_id 过滤兜底，共享库上线后该兜底
         # 将按可见性分流，必须在会话创建口把住第一道门。
         if kb_ids:
-            self._validate_kb_read(user_id=user_id, kb_ids=kb_ids)
+            kb_ids = self.resolve_turn_kb_ids(user_id=user_id, kb_ids=kb_ids)
 
         sess_id = generate_session_id()
         manager = get_mysql_manager()
@@ -230,33 +232,18 @@ class ChatSessionService:
                 )
             return knowledge_base_ids
 
-    def _validate_kb_read(
+    def resolve_turn_kb_ids(
         self,
         *,
         user_id: str,
         kb_ids: List[str],
-    ) -> None:
-        """校验会话绑定的每个知识库对创建者可读（KBAccess 统一判定）。
-
-        Raises:
-            ValueError: 存在不可读的知识库（上游转 422）
-        """
-        from src.db.mysql.repositories.business.knowledge_base_repo import (
-            knowledge_base_repo,
-        )
-        from src.service.knowledge.kb_access import resolve_kb_access
-
-        manager = get_mysql_manager()
-        with manager.get_session() as db:
-            denied = []
-            for kb_id in kb_ids:
-                kb = knowledge_base_repo.get_by_id(db, kb_id)
-                if kb is None or not resolve_kb_access(db, user_id, kb).can_read:
-                    denied.append(kb_id)
-        if denied:
-            raise ValueError(
-                f"无权访问以下知识库: {', '.join(denied)}"
-            )
+    ) -> List[str]:
+        """每轮重新解析；自动范围不回写会话，以便下轮反映成员关系变化。"""
+        try:
+            with get_mysql_manager().get_session() as db:
+                return [kb.knowledge_base_id for kb in resolve_kb_scope(db, user_id, kb_ids)]
+        except HTTPException as exc:
+            raise ValueError(exc.detail) from exc
 
     # ============================================================
     # 查询

@@ -25,16 +25,18 @@
 =================================================="""
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Sequence
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from src.db.mysql.connection.factory import get_mysql_manager
 from src.db.mysql.models.business.knowledge_base import KnowledgeBase
 from src.db.mysql.repositories.business.knowledge_base_repo import (
     knowledge_base_repo,
 )
 from src.db.mysql.repositories.business.team_member_repo import team_member_repo
+from src.retrieve.types.query import MetadataFilter
 
 # 可见性枚举（knowledge_base.visibility）
 VISIBILITY_PRIVATE = "private"
@@ -141,6 +143,33 @@ def has_read_any_kb(
     return False
 
 
+def readable_kbs(session: Session, user_id: str) -> list[KnowledgeBase]:
+    """与知识库列表使用同一口径，不按上传者推断可读范围。"""
+    team_ids = team_member_repo.list_team_ids_by_user(session, user_id)
+    return knowledge_base_repo.get_accessible(session, user_id, team_ids)
+
+
+def resolve_kb_scope(
+    session: Session, user_id: str, requested: Optional[Sequence[str]] = None,
+) -> list[KnowledgeBase]:
+    """空请求表示全部可读；解析结果为空时不能再传给检索层当作不限库。"""
+    ids = list(dict.fromkeys(requested or []))
+    if len(ids) == 1:
+        return [require_kb_access(session, user_id, ids[0], level="read")]
+
+    readable = readable_kbs(session, user_id)
+    if not ids:
+        if not readable:
+            raise HTTPException(status_code=403, detail="当前没有可读取的知识库")
+        return readable
+
+    # 首页可能一次涉及很多库，批量校验而非按库逐一查询成员关系。
+    by_id = {kb.knowledge_base_id: kb for kb in readable}
+    if any(k not in by_id for k in ids):
+        raise HTTPException(status_code=403, detail="所选知识库不存在或无权限")
+    return [by_id[k] for k in ids]
+
+
 def build_kb_scoped_filter(
     user_id: str,
     knowledge_base_id: Optional[str],
@@ -152,10 +181,10 @@ def build_kb_scoped_filter(
 ):
     """构造检索过滤条件（判权 + 可见性分流，设计文档 §5.2.4）
 
-    - 未指定 kb → user_id 过滤（现状语义：我的库全集）
+    - 未指定 kb → 与知识库列表一致的全部可读库
     - private kb → user_id + kb（纵深防御保留）
-    - team/public kb → 仅 kb（共享库向量按 kb 隔离，带 user_id 必然 0 命中）
-    - 多 kb（``knowledge_base_ids`` 非空，会话绑定多库场景）→ 逐库判权后
+    - team/public kb → 仅 kb（共享库内其他成员的记录有不同的 user_id）
+    - 多 kb（``knowledge_base_ids`` 非空，会话绑定多库场景）→ 批量判权后
       ``knowledge_base_id in [...]``；全部为私库时额外保留 user_id 纵深防御
 
     墓碑排除（exclude_deleted）由调用方按返回的 filter 形态自行套用。
@@ -163,42 +192,16 @@ def build_kb_scoped_filter(
     Raises:
         HTTPException: 404/403 目标知识库不可读
     """
-    from src.db.mysql.connection.factory import get_mysql_manager
-    from src.retrieve.types.query import MetadataFilter
-
-    kwargs: dict = {}
-    if knowledge_base_ids:
-        kb_list = [k for k in dict.fromkeys(knowledge_base_ids) if k]
-        manager = get_mysql_manager()
-        with manager.get_session() as session:
-            kbs = [
-                require_kb_access(session, user_id, k, level="read")
-                for k in kb_list
-            ]
-            all_private = all(
-                (kb.visibility or VISIBILITY_PRIVATE) == VISIBILITY_PRIVATE
-                for kb in kbs
-            )
-        if all_private:
-            kwargs["user_id"] = user_id
-        filters = MetadataFilter(knowledge_base_ids=kb_list, **kwargs)
-    elif knowledge_base_id:
-        manager = get_mysql_manager()
-        with manager.get_session() as session:
-            kb = require_kb_access(
-                session, user_id, knowledge_base_id, level="read"
-            )
-            shared = (kb.visibility or VISIBILITY_PRIVATE) in (
-                VISIBILITY_TEAM,
-                VISIBILITY_PUBLIC,
-            )
-        if not shared:
-            kwargs["user_id"] = user_id
-        kwargs["knowledge_base_id"] = knowledge_base_id
-        filters = MetadataFilter(**kwargs)
-    else:
-        kwargs["user_id"] = user_id
-        filters = MetadataFilter(**kwargs)
+    single = knowledge_base_id if not knowledge_base_ids else None
+    with get_mysql_manager().get_session() as session:
+        kbs = resolve_kb_scope(session, user_id, [single] if single else knowledge_base_ids)
+        kb_ids = [kb.knowledge_base_id for kb in kbs]
+        private = all((kb.visibility or VISIBILITY_PRIVATE) == VISIBILITY_PRIVATE for kb in kbs)
+    filters = MetadataFilter(
+        user_id=user_id if private else None,
+        knowledge_base_id=single,
+        knowledge_base_ids=None if single else kb_ids,
+    )
 
     if document_id:
         filters.document_id = document_id
