@@ -289,6 +289,8 @@ class HeadlessTurnService:
                     session_id=session_id,
                     user_id=user_id,
                     query=body.query,
+                    inline_knowledge=getattr(body, "inline_knowledge", False),
+                    strict_knowledge=getattr(body, "strict", False),
                     skip_title=True,
                 )):
                     if ev.type is ChatEventType.ERROR:

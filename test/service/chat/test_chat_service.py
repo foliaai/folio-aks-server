@@ -124,6 +124,9 @@ class _FakeSessionService:
         self.rename_calls: List[Dict[str, Any]] = []
         self.load_history_returns: List[Any] = []
 
+    def resolve_turn_kb_ids(self, *, user_id: str, kb_ids: List[str]) -> List[str]:
+        return kb_ids or ["kb_test"]
+
     def get_session(self, *, session_id: str, user_id: str):
         if self.session is None:
             return None

@@ -23,13 +23,15 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class TurnRunRequest(BaseModel):
     """一次性对话轮请求"""
 
     query: str = Field(..., min_length=1, description="本轮用户输入")
+    inline_knowledge: bool = False
+    strict: bool = False
     knowledge_base_ids: List[str] = Field(
         default_factory=list,
         description="本会话允许检索的知识库 ID 列表；空表示用户全部可读的知识库",
@@ -55,6 +57,13 @@ class TurnRunRequest(BaseModel):
             "None 表示沿用该模型在知识库界面的默认档位（模型不支持思考时为 off）"
         ),
     )
+
+
+    @model_validator(mode="after")
+    def check_scoped_turn(self):
+        if (self.strict or self.inline_knowledge) and not self.knowledge_base_ids:
+            raise ValueError("指定资料模式必须传入非空知识库范围")
+        return self
 
 
 class TurnRunStats(BaseModel):

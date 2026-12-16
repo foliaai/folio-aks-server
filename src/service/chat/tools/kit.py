@@ -8,13 +8,19 @@ from functools import partial
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from loguru import logger
+from sqlalchemy import and_
 
 from src.client.llm.types import ToolSchema
+from src.db.mysql.connection.factory import get_mysql_manager
+from src.db.mysql.models.base.chunk_section_document import ChunkSectionDocument
+from src.db.mysql.models.base.section_document import SectionDocument
+from src.db.mysql.models.business.workspace_file_system import WorkspaceFileSystem
 from src.retrieve.types.result import ChunkItem
 from src.service.chat.chunk_alias_map import NavAliasMap
 from src.service.chat.tools.handlers import ALL_TOOL_DEFINITIONS
 from src.service.chat.tools.registry import BUILTIN_NAV_SCHEMAS, DEFAULT_NAV_TOOLS
 from src.service.chat.tools.runtime import get_current_tool_call_id, set_current_tool_call_id
+from src.service.knowledge.kb_access import resolve_kb_scope
 
 
 class KnowledgeNavToolKit:
@@ -42,6 +48,7 @@ class KnowledgeNavToolKit:
         user_id: str = "",
         knowledge_base_ids: Optional[List[str]] = None,
         scope_document_ids: Optional[List[str]] = None,
+        documents_by_kb: Optional[dict[str, list[str]]] = None,
         scope_kind: str = "kb",
         scope_label: Optional[str] = None,
         enable_route_planner: bool = False,
@@ -58,6 +65,7 @@ class KnowledgeNavToolKit:
             list(scope_document_ids) if scope_document_ids is not None else None
         )
         self.scope_doc_id_set: frozenset = frozenset(self.scope_document_ids or [])
+        self.documents_by_kb = documents_by_kb or {}
         self.scope_kind = scope_kind
         if scope_label:
             self.scope_label = scope_label
@@ -166,6 +174,10 @@ class KnowledgeNavToolKit:
             return scope_msg
 
         try:
+            # 直接阅读/导航不像搜索工具那样经过 MetadataFilter，按解析后的锚点校验。
+            if self.user_id and name not in ("grep_chunks", "search_knowledge_base"):
+                if not self._navigation_in_scope(unwrapped):
+                    return "目标资料不在本轮可读范围内，请在当前范围重新检索。"
             return await handler(**unwrapped)
         except TypeError as e:
             logger.warning(f"工具 {name} 入参不匹配: {e} | args={unwrapped}")
@@ -173,6 +185,37 @@ class KnowledgeNavToolKit:
         except Exception as e:  # noqa: BLE001
             logger.warning(f"工具 {name} 执行异常: {e}")
             return f"工具执行失败: {e}"
+
+    def _navigation_in_scope(self, args: Dict[str, Any]) -> bool:
+        chunk_ids = set(args.get("chunk_ids") or [])
+        if args.get("chunk_id"):
+            chunk_ids.add(args["chunk_id"])
+        section_id = args.get("section_id")
+        document_id = args.get("document_id")
+        with get_mysql_manager().get_session() as db:
+            allowed = resolve_kb_scope(db, self.user_id, self.knowledge_base_ids)
+            files = db.query(WorkspaceFileSystem).filter(
+                WorkspaceFileSystem.knowledge_base_id.in_([kb.knowledge_base_id for kb in allowed]),
+                WorkspaceFileSystem.deleted == 0,
+            )
+            if self.scope_doc_id_set:
+                files = files.filter(WorkspaceFileSystem.document_id.in_(self.scope_doc_id_set))
+            for kb, ids in self.documents_by_kb.items():
+                files = files.filter((WorkspaceFileSystem.knowledge_base_id != kb) |
+                                     WorkspaceFileSystem.document_id.in_(ids))
+            if document_id:
+                files = files.filter(WorkspaceFileSystem.document_id == document_id)
+            if not chunk_ids and not section_id:
+                return bool(document_id) and files.first() is not None
+
+            relation = ChunkSectionDocument if chunk_ids else SectionDocument
+            key = relation.chunk_id if chunk_ids else relation.section_id
+            requested = chunk_ids or {section_id}
+            rows = files.join(relation, and_(
+                relation.document_id == WorkspaceFileSystem.document_id,
+                relation.knowledge_base_id == WorkspaceFileSystem.knowledge_base_id,
+            )).filter(relation.deleted == 0, key.in_(requested)).with_entities(key).all()
+            return {row[0] for row in rows} == requested
 
     def _enforce_scope(
         self,
