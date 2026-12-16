@@ -2,7 +2,8 @@
 # 只装系统依赖 + uv，Python 依赖不进镜像——容器启动时 uv sync 到具名卷 /opt/venv，
 # 源码由 compose bind mount 到 /app，改 pyproject/uv.lock 免重建镜像。
 # 生产镜像看同目录 Dockerfile。
-FROM python:3.13-slim
+# 基础镜像锁 digest：镜像加速站对漂移 tag 的旧 digest 会 404（2026-12-16 部署事故根因），升级时换 digest
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 # 与生产 Dockerfile 同款：LibreOffice（Word/PPT/Excel 转 PDF）+ 中文字体，
 # 保证 office 解析链路与宿主机（本机装了 LibreOffice.app）不降级
