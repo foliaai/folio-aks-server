@@ -31,6 +31,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from loguru import logger
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -51,8 +52,10 @@ from src.db.mysql.repositories.business.knowledge_base_repo import (
     knowledge_base_repo,
 )
 from src.db.mysql.repositories.business.team_member_repo import team_member_repo
+from src.service.knowledge.inline_scope import search_assets
 from src.service.knowledge.kb_access import (
     can_create_public_kb,
+    readable_kbs,
     require_kb_access,
 )
 
@@ -203,8 +206,7 @@ async def list_knowledge_bases(
     user_id: str = Depends(get_current_user_id),
     session: Session = Depends(get_db_session),
 ) -> ApiResponse[KnowledgeBaseListResponse]:
-    team_ids = team_member_repo.list_team_ids_by_user(session, user_id)
-    kbs = knowledge_base_repo.get_accessible(session, user_id, team_ids)
+    kbs = readable_kbs(session, user_id)
     team_names = _team_name_map(session, kbs)
     items = [_to_kb_info(kb, team_names) for kb in kbs]
     return ApiResponse.success(
@@ -216,6 +218,20 @@ async def list_knowledge_bases(
             ),
         )
     )
+
+
+class MentionSearch(BaseModel):
+    query: str = Field("", max_length=255)
+    knowledge_base_ids: list[str] = Field(default_factory=list)
+
+
+@router.post("/mentions", summary="跨可读知识库搜索可引用的文件夹和文件")
+def list_mentions(
+    body: MentionSearch,
+    user_id: str = Depends(get_current_user_id),
+    session: Session = Depends(get_db_session),
+):
+    return ApiResponse.success(data={"items": search_assets(session, user_id, body.query, body.knowledge_base_ids)})
 
 
 @router.get(
@@ -236,8 +252,7 @@ async def list_children(
     session: Session = Depends(get_db_session),
 ) -> ApiResponse[KnowledgeBaseListResponse]:
     if parent_knowledge_base_id is None:
-        team_ids = team_member_repo.list_team_ids_by_user(session, user_id)
-        kbs = knowledge_base_repo.get_accessible(session, user_id, team_ids)
+        kbs = readable_kbs(session, user_id)
         kbs = [kb for kb in kbs if kb.parent_knowledge_base_id is None]
     else:
         # 判权：父库可读即可浏览其子树

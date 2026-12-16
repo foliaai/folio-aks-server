@@ -68,6 +68,7 @@ def _chunks_brief(chunks: List[ChunkItem]) -> List[Dict[str, Any]]:
         {
             "chunk_id": chunk.chunk_id,
             "document_id": chunk.document_id,
+            "knowledge_base_id": chunk.knowledge_base_id,
             "score": chunk.score,
             "preview": (chunk.text or "")[:200],
         }
@@ -165,6 +166,7 @@ async def handle(
         return "search_knowledge_base: 当前会话绑定的知识库已不可访问。"
     if kit.scope_document_ids:
         filters.document_ids = list(kit.scope_document_ids)
+    filters.documents_by_kb = kit.documents_by_kb
     exclude_deleted(filters)
 
     request = RetrieveRequest(

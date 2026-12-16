@@ -31,6 +31,9 @@ class MetadataFilter(BaseModel):
     document_id: Optional[str] = None
     document_ids: Optional[List[str]] = None
     exclude_document_ids: Optional[List[str]] = None
+    # 同一文档可存在于多个库；某个库的待清理副本不影响其他库。
+    exclude_documents_by_kb: dict[str, list[str]] = Field(default_factory=dict)
+    documents_by_kb: dict[str, list[str]] = Field(default_factory=dict)
     section_ids: Optional[List[str]] = None
     knowledge_base_id: Optional[str] = None
     knowledge_base_ids: Optional[List[str]] = None
@@ -57,6 +60,12 @@ class MetadataFilter(BaseModel):
         if self.exclude_document_ids:
             ids_str = ", ".join(f"'{d}'" for d in self.exclude_document_ids)
             parts.append(f"document_id not in [{ids_str}]")
+        for kb_id, doc_ids in self.documents_by_kb.items():
+            ids_str = ", ".join(f"'{d}'" for d in doc_ids)
+            parts.append(f"(knowledge_base_id != '{kb_id}' or document_id in [{ids_str}])")
+        for kb_id, doc_ids in self.exclude_documents_by_kb.items():
+            ids_str = ", ".join(f"'{d}'" for d in doc_ids)
+            parts.append(f"not (knowledge_base_id == '{kb_id}' and document_id in [{ids_str}])")
         if self.knowledge_base_ids:
             ids_str = ", ".join(f"'{k}'" for k in self.knowledge_base_ids)
             parts.append(f"knowledge_base_id in [{ids_str}]")

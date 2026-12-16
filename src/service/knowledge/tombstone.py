@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Tuple
 from loguru import logger
 
 from src.db.mysql.connection.factory import get_mysql_manager
+from src.db.mysql.models.business.workspace_file_system import WorkspaceFileSystem
 from src.db.mysql.repositories.business.workspace_file_system_repo import (
     workspace_file_system_repo,
 )
@@ -128,22 +129,30 @@ def exclude_deleted(filters: MetadataFilter) -> MetadataFilter:
     所有构造 ``MetadataFilter`` 去做召回的地方都应该调一次，
     否则已删文件的向量在清理完成前仍会被召回到回答里。
 
-    口径：filters 带 user_id（私有库/未指定库）→ 按 (user, kb) 排除；
+    口径：filters 带 user_id（私有库）→ 按 (user, kb) 排除；
     filters 只带 kb（共享库分流后的形态）→ 按 kb 聚合排除（全员生效）；
-    filters 带多 kb（会话绑定多库）→ 逐 kb 聚合后并集。
+    filters 带多 kb（包括首页全量范围）→ 批量查询，避免按库逐次访问数据库。
 
     Returns:
         传入的 filters 本身，便于链式书写
     """
     kb_ids = list(filters.knowledge_base_ids or [])
     if len(kb_ids) > 1:
-        excluded: List[str] = []
-        seen: set = set()
-        for kb_id in kb_ids:
-            for doc_id in get_kb_tombstoned_document_ids(kb_id):
-                if doc_id not in seen:
-                    seen.add(doc_id)
-                    excluded.append(doc_id)
+        try:
+            with get_mysql_manager().get_session() as session:
+                rows = session.query(
+                    WorkspaceFileSystem.knowledge_base_id, WorkspaceFileSystem.document_id,
+                ).filter(
+                    WorkspaceFileSystem.knowledge_base_id.in_(kb_ids),
+                    WorkspaceFileSystem.deleted != 0,
+                    WorkspaceFileSystem.document_id.isnot(None),
+                ).distinct().all()
+                for kb_id, doc_id in rows:
+                    if doc_id:
+                        filters.exclude_documents_by_kb.setdefault(kb_id, []).append(doc_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"批量查询待清理 document_id 失败，本轮不排除: {exc}")
+        return filters
     else:
         kb_id = filters.knowledge_base_id or (kb_ids[0] if kb_ids else None)
         if kb_id and not filters.user_id:

@@ -22,11 +22,15 @@
 =================================================="""
 from __future__ import annotations
 
-from typing import List, Optional, Set
+from typing import List, Optional
 
 from loguru import logger
+from sqlalchemy import and_, or_
 
+from src.db.mysql.connection.factory import get_mysql_manager
+from src.db.mysql.models.base.chunk_section_document import ChunkSectionDocument
 from src.retrieve.types.query import MetadataFilter
+from src.service.knowledge.kb_access import readable_kbs
 
 
 _FILTER_FIELDS = (
@@ -35,6 +39,8 @@ _FILTER_FIELDS = (
     "document_id",
     "document_ids",
     "exclude_document_ids",
+    "exclude_documents_by_kb",
+    "documents_by_kb",
     "section_ids",
     "user_id",
 )
@@ -45,47 +51,6 @@ def filter_has_chunk_scope(filters: Optional[MetadataFilter]) -> bool:
     if filters is None:
         return False
     return any(getattr(filters, f, None) for f in _FILTER_FIELDS)
-
-
-def _resolve_readable_kb_ids(session, user_id: str) -> List[str]:
-    """解析 ``user_id`` 可读的全部知识库 ID（私有属主 + 团队成员 + 公共）。
-
-    chunk_section_document 表没有 user_id 列，user_id 维度的裁剪只能先
-    解析成 kb 集合再过滤；解析结果为空说明该用户名下无任何可读库，
-    调用方应得到空结果而非全量。
-    """
-    from src.db.mysql.models.business.knowledge_base import KnowledgeBase
-    from src.db.mysql.models.business.team_member import TeamMember
-
-    kb_ids: Set[str] = set()
-    rows = session.query(KnowledgeBase.knowledge_base_id).filter(
-        KnowledgeBase.deleted == 0,
-    ).filter(
-        (KnowledgeBase.user_id == user_id)
-        | (
-            (KnowledgeBase.visibility == "public")
-            & KnowledgeBase.visibility.isnot(None)
-        ),
-    ).all()
-    kb_ids.update(r[0] for r in rows if r and r[0])
-
-    # team_member 是纯关系表（无 deleted 列）
-    team_rows = (
-        session.query(KnowledgeBase.knowledge_base_id)
-        .join(
-            TeamMember,
-            (TeamMember.team_id == KnowledgeBase.team_id)
-            & (TeamMember.user_id == user_id),
-        )
-        .filter(
-            KnowledgeBase.deleted == 0,
-            KnowledgeBase.visibility == "team",
-            KnowledgeBase.team_id.isnot(None),
-        )
-        .all()
-    )
-    kb_ids.update(r[0] for r in team_rows if r and r[0])
-    return sorted(kb_ids)
 
 
 def resolve_chunk_ids_from_filters(
@@ -105,19 +70,8 @@ def resolve_chunk_ids_from_filters(
         return None
 
     try:
-        from sqlalchemy.orm import Session
-
-        from src.db.mysql.connection.factory import get_mysql_manager
-        from src.db.mysql.models.base.chunk_section_document import (
-            ChunkSectionDocument,
-        )
-    except Exception as e:
-        logger.warning(f"MySQL 模块加载失败，字面检索按空结果处理: {e}")
-        return []
-
-    try:
         manager = get_mysql_manager()
-        with manager.get_session() as session:  # type: Session
+        with manager.get_session() as session:
             q = session.query(ChunkSectionDocument.chunk_id).filter(
                 ChunkSectionDocument.deleted == 0,
             )
@@ -134,7 +88,7 @@ def resolve_chunk_ids_from_filters(
                 )
             elif filters.user_id:
                 # 表无 user_id 列：先解析用户可读 kb 集合再按 kb 收敛
-                readable = _resolve_readable_kb_ids(session, filters.user_id)
+                readable = [kb.knowledge_base_id for kb in readable_kbs(session, filters.user_id)]
                 if not readable:
                     logger.debug(
                         f"resolve_chunk_ids_from_filters: user={filters.user_id} "
@@ -158,6 +112,16 @@ def resolve_chunk_ids_from_filters(
                         list(filters.exclude_document_ids)
                     ),
                 )
+            for kb_id, doc_ids in filters.documents_by_kb.items():
+                q = q.filter(or_(
+                    ChunkSectionDocument.knowledge_base_id != kb_id,
+                    ChunkSectionDocument.document_id.in_(doc_ids),
+                ))
+            for kb_id, doc_ids in filters.exclude_documents_by_kb.items():
+                q = q.filter(~and_(
+                    ChunkSectionDocument.knowledge_base_id == kb_id,
+                    ChunkSectionDocument.document_id.in_(doc_ids),
+                ))
             if filters.section_ids:
                 q = q.filter(
                     ChunkSectionDocument.section_id.in_(list(filters.section_ids)),
