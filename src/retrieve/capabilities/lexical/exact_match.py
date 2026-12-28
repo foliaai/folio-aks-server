@@ -18,6 +18,7 @@
          
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
+import asyncio
 import re
 from typing import Any, Dict, List, Optional
 
@@ -59,7 +60,10 @@ class ExactMatch(BaseCapability):
         # 透传 MetadataFilter：先在 MySQL 解析 chunk_id 集合，再注入 _id $in 条件
         # （2026-10-26 起解析失败 fail-closed 返回空集，不再回退无限制查询）
         if filter_has_chunk_scope(query.filters):
-            allowed_ids = resolve_chunk_ids_from_filters(query.filters)
+            allowed_ids = await asyncio.to_thread(
+                resolve_chunk_ids_from_filters,
+                query.filters,
+            )
             if allowed_ids is None:
                 # 理论不可达（前置 filter_has_chunk_scope 已保证有裁剪字段），
                 # 防御性 fail-closed

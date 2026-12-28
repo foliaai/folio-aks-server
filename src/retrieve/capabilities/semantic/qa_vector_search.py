@@ -36,7 +36,6 @@ from src.db.milvus import BaseMilvusManager
 from src.db.milvus.repositories.extract.atomic_qa_repository import AtomicQARepository
 from src.retrieve.capabilities.base import CapabilityDescriptor
 from src.retrieve.capabilities.semantic.base_vector_search import BaseVectorSearch
-from src.retrieve.types.query import SemanticQuery
 from src.retrieve.types.result import QAItem, RetrieveResult
 
 
@@ -54,8 +53,11 @@ class QAVectorSearch(BaseVectorSearch):
         self,
         embedding_client: Optional[EmbeddingClient] = None,
         milvus_manager: Optional[BaseMilvusManager] = None,
+        *,
+        repository: Optional[AtomicQARepository] = None,
     ) -> None:
-        repository = AtomicQARepository(manager=milvus_manager)
+        if repository is None:
+            repository = AtomicQARepository(manager=milvus_manager)
         super().__init__(repository=repository, embedding_client=embedding_client)
 
     async def _do_execute(self, **kwargs: Any) -> RetrieveResult:

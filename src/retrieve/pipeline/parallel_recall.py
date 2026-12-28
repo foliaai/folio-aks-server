@@ -20,10 +20,12 @@
 =================================================="""
 import asyncio
 import time
-from typing import Any, List
+from typing import Any, Dict, List, Sequence
 
 from loguru import logger
 
+from src.retrieve.capabilities.base import BaseCapability
+from src.retrieve.pipeline.embedding_cache import RequestEmbeddingCache
 from src.retrieve.pipeline.route_registry import RouteRegistry
 from src.retrieve.pipeline.types import RecallResult, RouteConfig
 from src.retrieve.types.enums import MatchMode, SemanticTarget
@@ -195,25 +197,83 @@ class ParallelRecallExecutor:
     def __init__(self, registry: RouteRegistry) -> None:
         self._registry = registry
 
+    async def initialize_routes(
+        self,
+        route_names: Sequence[str],
+    ) -> tuple[Dict[str, BaseCapability], Dict[str, float]]:
+        """按路由名并发初始化 capability，并返回每路初始化耗时。"""
+        async def initialize_route(route_name: str):
+            started = time.perf_counter()
+            try:
+                capability = await asyncio.to_thread(self._registry.get, route_name)
+            except Exception as e:
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                return route_name, e, elapsed_ms
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            return route_name, capability, elapsed_ms
+
+        initialized = await asyncio.gather(*(
+            initialize_route(route_name) for route_name in route_names
+        ))
+        capabilities: Dict[str, BaseCapability] = {}
+        initialization_times: Dict[str, float] = {}
+        for route_name, capability, initialization_ms in initialized:
+            initialization_times[route_name] = initialization_ms
+            if isinstance(capability, Exception):
+                logger.error(f"路由 {route_name} 初始化失败: {capability}")
+                continue
+            capabilities[route_name] = capability
+        return capabilities, initialization_times
+
     async def execute(
         self,
         routes: List[RouteConfig],
         query_text: str,
         filters: MetadataFilter,
+        embedding_cache: RequestEmbeddingCache | None = None,
     ) -> List[RecallResult]:
         """并行执行所有路由，返回各路结果
 
         注意：跳过未注册路由后，``routes[i]`` 与 ``results[i]`` 会错位，
         因此这里维护一份与 ``tasks`` 一一对应的 ``accepted_routes`` 列表。
         """
-        accepted_routes: List[RouteConfig] = []
-        tasks = []
+        candidate_routes: List[RouteConfig] = []
+        route_names: List[str] = []
         for route_cfg in routes:
             if not self._registry.has(route_cfg.route):
                 logger.warning(f"跳过未注册路由: {route_cfg.route}")
                 continue
+            candidate_routes.append(route_cfg)
+            if route_cfg.route not in route_names:
+                route_names.append(route_cfg.route)
+
+        if not candidate_routes:
+            return []
+
+        if embedding_cache is not None:
+            for route_cfg in candidate_routes:
+                if is_semantic_route(route_cfg.route):
+                    embedding_cache.prepare(
+                        effective_route_query(route_cfg, query_text)
+                    )
+
+        capabilities, initialization_times = await self.initialize_routes(route_names)
+
+        accepted_routes: List[RouteConfig] = []
+        tasks = []
+        for route_cfg in candidate_routes:
+            capability = capabilities.get(route_cfg.route)
+            if capability is None:
+                continue
             accepted_routes.append(route_cfg)
-            tasks.append(self._execute_single(route_cfg, query_text, filters))
+            tasks.append(self._execute_single(
+                route_cfg,
+                query_text,
+                filters,
+                embedding_cache=embedding_cache,
+                capability=capability,
+                initialization_time_ms=initialization_times[route_cfg.route],
+            ))
 
         if not tasks:
             return []
@@ -236,12 +296,31 @@ class ParallelRecallExecutor:
         route_cfg: RouteConfig,
         query_text: str,
         filters: MetadataFilter,
+        *,
+        embedding_cache: RequestEmbeddingCache | None,
+        capability: BaseCapability,
+        initialization_time_ms: float,
     ) -> RecallResult:
         """执行单路召回"""
         start = time.perf_counter()
-        capability = self._registry.get(route_cfg.route)
-
         query_obj = build_query_for_route(route_cfg, query_text, filters)
+        embedding_wait_ms = 0.0
+        if (
+            embedding_cache is not None
+            and isinstance(query_obj, SemanticQuery)
+            and query_obj.query_vector is None
+        ):
+            embed_start = time.perf_counter()
+            try:
+                query_obj.query_vector = await embedding_cache.get(query_obj.query_text)
+            except Exception as e:
+                logger.warning(
+                    f"路由 {route_cfg.route} 共享向量化失败，"
+                    f"回退能力内独立向量化: {e}"
+                )
+            finally:
+                embedding_wait_ms = (time.perf_counter() - embed_start) * 1000
+
         result: RetrieveResult = await capability.execute(query=query_obj)
 
         elapsed_ms = (time.perf_counter() - start) * 1000
@@ -252,4 +331,6 @@ class ParallelRecallExecutor:
             items=chunk_items,
             total_count=len(chunk_items),
             execution_time_ms=elapsed_ms,
+            embedding_time_ms=result.embedding_time_ms + embedding_wait_ms,
+            initialization_time_ms=initialization_time_ms,
         )

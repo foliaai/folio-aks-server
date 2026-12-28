@@ -12,12 +12,15 @@
          
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
+import asyncio
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from loguru import logger
 
+from src.db.milvus.repositories import ChunkRepository
+from src.retrieve.pipeline.milvus_repositories import MilvusRepositories
 from src.retrieve.pipeline.types import RecallResult
 from src.retrieve.types.result import ChunkItem
 
@@ -46,19 +49,26 @@ class GranularityAligner:
     def __init__(
         self,
         drilldown_top_n: int = _DEFAULT_DRILLDOWN_TOP_N,
+        *,
+        repositories: Optional[MilvusRepositories] = None,
     ) -> None:
         self._drilldown_top_n = drilldown_top_n
+        self._repositories = repositories or MilvusRepositories()
 
     async def align(
         self,
         recall_results: List[RecallResult],
         query_vector: Optional[List[float]] = None,
+        query_text: Optional[str] = None,
+        embedding_cache: Any = None,
     ) -> List[RecallResult]:
         """对所有召回结果执行跨粒度对齐
 
         Args:
             recall_results: 各路召回结果
             query_vector: 查询向量（用于非 Chunk 粒度结果的 in-memory 二次精排）
+            query_text: 查询文本；仅在确实需要向量精排时供 embedding_cache 惰性取值
+            embedding_cache: 请求级向量缓存，避免 chunk/QA 直通场景额外向量化
 
         Returns:
             对齐后的 RecallResult 列表，所有 items 均为真实 Chunk 粒度
@@ -75,12 +85,19 @@ class GranularityAligner:
                 aligned_results.append(rr)
                 continue
 
-            aligned_items = await self._align_single_route(rr, query_vector)
+            aligned_items = await self._align_single_route(
+                rr,
+                query_vector,
+                query_text=query_text,
+                embedding_cache=embedding_cache,
+            )
             aligned_results.append(RecallResult(
                 route=rr.route,
                 items=aligned_items,
                 total_count=len(aligned_items),
                 execution_time_ms=rr.execution_time_ms,
+                embedding_time_ms=rr.embedding_time_ms,
+                initialization_time_ms=rr.initialization_time_ms,
             ))
 
         elapsed = (time.perf_counter() - start) * 1000
@@ -91,6 +108,8 @@ class GranularityAligner:
         self,
         rr: RecallResult,
         query_vector: Optional[List[float]],
+        query_text: Optional[str] = None,
+        embedding_cache: Any = None,
     ) -> List[ChunkItem]:
         """对单路结果中的非 Chunk 项执行下钻"""
         aligned: List[ChunkItem] = []
@@ -102,7 +121,11 @@ class GranularityAligner:
                 section_id = item.metadata.get("_section_id")
                 if section_id:
                     drilled = await self._drilldown_section(
-                        section_id, item.score, query_vector,
+                        section_id,
+                        item.score,
+                        query_vector,
+                        query_text=query_text,
+                        embedding_cache=embedding_cache,
                     )
                     aligned.extend(drilled)
                 continue
@@ -114,7 +137,10 @@ class GranularityAligner:
 
             if original_type == "summary":
                 summary_chunks = await self._drilldown_summary(
-                    item, query_vector,
+                    item,
+                    query_vector,
+                    query_text=query_text,
+                    embedding_cache=embedding_cache,
                 )
                 aligned.extend(summary_chunks)
                 continue
@@ -124,11 +150,29 @@ class GranularityAligner:
 
         return aligned
 
+    async def _resolve_query_vector(
+        self,
+        query_vector: Optional[List[float]],
+        query_text: Optional[str],
+        embedding_cache: Any,
+    ) -> Optional[List[float]]:
+        if query_vector:
+            return query_vector
+        if embedding_cache is None or not query_text:
+            return None
+        try:
+            return await embedding_cache.get(query_text)
+        except Exception as e:
+            logger.warning(f"对齐阶段获取 query 向量失败，跳过向量精排: {e}")
+            return None
+
     async def _drilldown_section(
         self,
         section_id: str,
         parent_score: float,
         query_vector: Optional[List[float]],
+        query_text: Optional[str] = None,
+        embedding_cache: Any = None,
     ) -> List[ChunkItem]:
         """Section → Chunk 下钻"""
         try:
@@ -137,22 +181,25 @@ class GranularityAligner:
             )
             from src.db.mysql.connection.factory import get_mysql_manager
 
-            manager = get_mysql_manager()
-            repo = ChunkSectionDocumentRepository()
+            def load_chunk_ids() -> List[str]:
+                with get_mysql_manager().get_session() as session:
+                    rels = ChunkSectionDocumentRepository().get_by_section_id(session, section_id)
+                    return [rel.chunk_id for rel in rels]
 
-            with manager.get_session() as session:
-                rels = repo.get_by_section_id(session, section_id)
+            chunk_ids = await asyncio.to_thread(load_chunk_ids)
 
-            if not rels:
+            if not chunk_ids:
                 return []
 
-            chunk_ids = [r.chunk_id for r in rels]
-
-            # 如果有 query_vector，做 in-memory 二次精排
-            if query_vector and len(chunk_ids) > self._drilldown_top_n:
-                chunk_ids = await self._inmemory_rerank_chunks(
-                    chunk_ids, query_vector, self._drilldown_top_n,
+            # 只有确实需要 in-memory 二次精排时才获取 query 向量
+            if len(chunk_ids) > self._drilldown_top_n:
+                effective_vector = await self._resolve_query_vector(
+                    query_vector, query_text, embedding_cache,
                 )
+                if effective_vector:
+                    chunk_ids = await self._inmemory_rerank_chunks(
+                        chunk_ids, effective_vector, self._drilldown_top_n,
+                    )
 
             decay = _SCORE_DECAY.get("section", 0.9)
             items: List[ChunkItem] = []
@@ -227,6 +274,8 @@ class GranularityAligner:
         self,
         item: ChunkItem,
         query_vector: Optional[List[float]],
+        query_text: Optional[str] = None,
+        embedding_cache: Any = None,
     ) -> List[ChunkItem]:
         """Summary (Document) → Section → Chunk 逐级下钻"""
         document_id = item.document_id
@@ -242,27 +291,39 @@ class GranularityAligner:
             )
             from src.db.mysql.connection.factory import get_mysql_manager
 
-            manager = get_mysql_manager()
             sec_repo = SectionDocumentRepository()
             chunk_repo = ChunkSectionDocumentRepository()
 
-            with manager.get_session() as session:
-                sections = sec_repo.get_by_document_id(session, document_id)
-                if not sections:
-                    return []
+            def load_all_chunk_ids() -> List[str]:
+                with get_mysql_manager().get_session() as session:
+                    sections = sec_repo.get_by_document_id(session, document_id)
+                    if not sections:
+                        return []
 
-                all_chunk_ids: List[str] = []
-                for sec in sections[:5]:
-                    rels = chunk_repo.get_by_section_id(session, sec.section_id)
-                    all_chunk_ids.extend(r.chunk_id for r in rels)
+                    section_ids = [sec.section_id for sec in sections[:5]]
+                    rels = chunk_repo.get_by_section_ids(session, section_ids)
+                    section_order = {
+                        section_id: index for index, section_id in enumerate(section_ids)
+                    }
+                    ordered_rels = sorted(
+                        rels,
+                        key=lambda rel: section_order.get(rel.section_id, len(section_order)),
+                    )
+                    return [rel.chunk_id for rel in ordered_rels]
+
+            all_chunk_ids = await asyncio.to_thread(load_all_chunk_ids)
 
             if not all_chunk_ids:
                 return []
 
-            if query_vector and len(all_chunk_ids) > self._drilldown_top_n:
-                all_chunk_ids = await self._inmemory_rerank_chunks(
-                    all_chunk_ids, query_vector, self._drilldown_top_n,
+            if len(all_chunk_ids) > self._drilldown_top_n:
+                effective_vector = await self._resolve_query_vector(
+                    query_vector, query_text, embedding_cache,
                 )
+                if effective_vector:
+                    all_chunk_ids = await self._inmemory_rerank_chunks(
+                        all_chunk_ids, effective_vector, self._drilldown_top_n,
+                    )
 
             decay = _SCORE_DECAY.get("summary", 0.7)
             items: List[ChunkItem] = []
@@ -292,10 +353,11 @@ class GranularityAligner:
         从 Milvus 获取 chunk 向量，在内存中计算 cosine similarity 排序。
         """
         try:
-            from src.db.milvus.repositories.base.chunk_repository import ChunkRepository
+            def load_vectors():
+                repo = self._repositories.get(ChunkRepository)
+                return repo.query_by_ids(chunk_ids, output_fields=["vector"])
 
-            repo = ChunkRepository()
-            entities = repo.query_by_ids(chunk_ids, output_fields=["vector"])
+            entities = await asyncio.to_thread(load_vectors)
 
             if not entities:
                 return chunk_ids[:top_n]

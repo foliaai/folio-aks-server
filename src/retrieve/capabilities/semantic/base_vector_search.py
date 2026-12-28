@@ -12,6 +12,8 @@
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 from abc import abstractmethod
+import asyncio
+import time
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
@@ -71,7 +73,12 @@ class BaseVectorSearch(BaseCapability):
         """统一执行流程"""
         query: SemanticQuery = kwargs["query"]
 
+        embed_t0 = time.perf_counter()
         query_vector = await self._ensure_query_vector(query)
+        embedding_time_ms = (
+            0.0 if query.query_vector is not None
+            else (time.perf_counter() - embed_t0) * 1000
+        )
 
         filter_expr = query.filters.to_milvus_filter_expr() if query.filters else None
 
@@ -79,7 +86,8 @@ class BaseVectorSearch(BaseCapability):
             query.consistency_level.value if query.consistency_level else None
         )
 
-        raw_results = self._repository.search(
+        raw_results = await asyncio.to_thread(
+            self._repository.search,
             vectors=[query_vector],
             vector_field="vector",
             top_k=query.top_k,
@@ -103,6 +111,7 @@ class BaseVectorSearch(BaseCapability):
         return RetrieveResult(
             items=items,
             total_count=len(items),
+            embedding_time_ms=embedding_time_ms,
         )
 
     @abstractmethod

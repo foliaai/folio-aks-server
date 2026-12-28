@@ -19,6 +19,8 @@
     2026/03/04 - 将编码器从 pymilvus BM25EmbeddingFunction 替换为 SparseEmbeddingClient（BGE-M3）
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
+import asyncio
+import time
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
@@ -46,9 +48,11 @@ class BM25Search(BaseCapability):
         self,
         milvus_manager: Optional[BaseMilvusManager] = None,
         sparse_embedding_client: Optional[SparseEmbeddingClient] = None,
+        *,
+        repository: Optional[ChunkRepository] = None,
     ) -> None:
         super().__init__()
-        self._repository = ChunkRepository(manager=milvus_manager)
+        self._repository = repository if repository is not None else ChunkRepository(manager=milvus_manager)
         self._sparse_client = sparse_embedding_client or create_sparse_embedding_client()
 
     async def _do_execute(self, **kwargs: Any) -> RetrieveResult:
@@ -57,11 +61,14 @@ class BM25Search(BaseCapability):
         if not query.query_text:
             raise ValueError("BM25Search 需要 query_text 参数")
 
+        embed_t0 = time.perf_counter()
         query_sparse_vector = await self._sparse_client.aembed_sparse(query.query_text)
+        embedding_time_ms = (time.perf_counter() - embed_t0) * 1000
 
         filter_expr = query.filters.to_milvus_filter_expr() if query.filters else None
 
-        raw_results = self._repository.search_sparse(
+        raw_results = await asyncio.to_thread(
+            self._repository.search_sparse,
             sparse_vectors=[query_sparse_vector],
             sparse_field="sparse_vector",
             top_k=query.top_k,
@@ -84,6 +91,7 @@ class BM25Search(BaseCapability):
         return RetrieveResult(
             items=items,
             total_count=len(items),
+            embedding_time_ms=embedding_time_ms,
         )
 
     def _build_result_items(self, hits: List[Dict[str, Any]]) -> List[ChunkItem]:

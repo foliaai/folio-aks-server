@@ -134,3 +134,4 @@ class RetrieveResult(BaseModel, Generic[T]):
     total_count: int = 0
     source_capability: str = ""
     execution_time_ms: float = 0.0
+    embedding_time_ms: float = 0.0

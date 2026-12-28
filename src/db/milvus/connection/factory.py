@@ -15,6 +15,7 @@
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 
+import threading
 from typing import Union, Optional
 from loguru import logger
 
@@ -26,6 +27,7 @@ from src.db.milvus.connection.milvus_lite_manager import MilvusLiteManager
 
 # 缓存已创建的实例
 _manager_instance: Optional[Union[MilvusManager, MilvusLiteManager]] = None
+_manager_lock = threading.Lock()
 
 
 def get_milvus_manager(mode: Optional[str] = None) -> BaseMilvusManager:
@@ -55,44 +57,42 @@ def get_milvus_manager(mode: Optional[str] = None) -> BaseMilvusManager:
     """
     global _manager_instance
     
-    # 如果已有实例且模式匹配，直接返回
-    if _manager_instance is not None:
-        if mode is None:
-            return _manager_instance
-        
-        # 检查类型是否匹配
-        if mode == "lite" and isinstance(_manager_instance, MilvusLiteManager):
-            return _manager_instance
-        elif mode == "server" and isinstance(_manager_instance, MilvusManager):
-            return _manager_instance
-        else:
+    # 创建/读取单例时持锁，避免多个首次使用线程重复创建连接管理器
+    with _manager_lock:
+        if _manager_instance is not None:
+            if mode is None:
+                return _manager_instance
+            if mode == "lite" and isinstance(_manager_instance, MilvusLiteManager):
+                return _manager_instance
+            if mode == "server" and isinstance(_manager_instance, MilvusManager):
+                return _manager_instance
             logger.warning(
                 f"请求的模式({mode})与现有实例不匹配，"
                 f"将使用现有实例: {type(_manager_instance).__name__}"
             )
             return _manager_instance
-    
-    # 确定使用的模式
-    if mode is None:
-        config = get_config_manager()
-        mode = config.get("milvus.mode", "lite").lower()
-    
-    mode = mode.lower()
-    
-    # 创建相应的管理器实例
-    if mode == "lite":
-        logger.info("创建 Milvus Lite 连接管理器")
-        _manager_instance = MilvusLiteManager()
-    elif mode == "server":
-        logger.info("创建 Milvus Server 连接管理器")
-        _manager_instance = MilvusManager()
-    else:
-        raise ValueError(
-            f"不支持的Milvus模式: {mode}，"
-            f"请使用 'server' 或 'lite'"
-        )
-    
-    return _manager_instance
+
+        # 确定使用的模式
+        if mode is None:
+            config = get_config_manager()
+            mode = config.get("milvus.mode", "lite").lower()
+
+        mode = mode.lower()
+
+        # 创建相应的管理器实例
+        if mode == "lite":
+            logger.info("创建 Milvus Lite 连接管理器")
+            _manager_instance = MilvusLiteManager()
+        elif mode == "server":
+            logger.info("创建 Milvus Server 连接管理器")
+            _manager_instance = MilvusManager()
+        else:
+            raise ValueError(
+                f"不支持的Milvus模式: {mode}，"
+                f"请使用 'server' 或 'lite'"
+            )
+
+        return _manager_instance
 
 
 def get_milvus_server_manager() -> MilvusManager:
