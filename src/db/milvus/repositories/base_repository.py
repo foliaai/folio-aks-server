@@ -505,6 +505,16 @@ class BaseRepository(ABC):
         expr = f"id in {ids}"
         return self.query(expr, output_fields=output_fields, limit=len(ids))
     
+    @property
+    def scalar_output_fields(self) -> list[str]:
+        """Use the loaded collection's local schema, not a separate describe RPC."""
+        if self._collection is None:
+            raise RuntimeError("Collection未初始化")
+        return [
+            field.name for field in self._collection.schema.fields
+            if not field.dtype.name.endswith("_VECTOR")
+        ]
+
     def search(
         self,
         vectors: List[List[float]],

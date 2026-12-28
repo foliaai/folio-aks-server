@@ -26,6 +26,8 @@ from src.retrieve.types.result import RetrieveResult
 
 
 class _BlockingRepo:
+    scalar_output_fields = ["id"]
+
     def __init__(self, delay=0.12):
         self.delay = delay
         self.started = []

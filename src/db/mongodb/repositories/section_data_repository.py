@@ -13,11 +13,11 @@
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 
-from typing import Any, Dict, List, Optional
 from datetime import datetime
+from typing import Any, Dict, List
 
-from src.db.mongodb.repositories.base_repository import BaseRepository
 from src.db.mongodb.models.section_data import SectionData
+from src.db.mongodb.repositories.base_repository import BaseRepository
 
 
 class SectionDataRepository(BaseRepository[SectionData]):
@@ -144,22 +144,28 @@ class SectionDataRepository(BaseRepository[SectionData]):
         """
         if not qa_ids:
             return {}
-        # 利用 idx_atomic_qa_qa_id 索引
-        results = await SectionData.find({
-            "deleted": 0,
-            "atomic_qa.qa_id": {"$in": qa_ids},
-        }).to_list()
+        ids = list(dict.fromkeys(qa_ids))
+        # Keep the indexed predicate separate: $filter must retain every hit in a section.
+        results = await SectionData.get_pymongo_collection().find(
+            {"deleted": 0, "atomic_qa.qa_id": {"$in": ids}},
+            {
+                "_id": 1,
+                "atomic_qa": {
+                    "$filter": {
+                        "input": "$atomic_qa",
+                        "as": "qa",
+                        "cond": {"$in": ["$$qa.qa_id", {"$literal": ids}]},
+                    }
+                },
+            },
+        ).to_list(length=None)
 
         qa_map: Dict[str, Dict[str, Any]] = {}
         for sec in results:
-            section_id = sec.id
-            for qa in (sec.atomic_qa or []):
+            for qa in sec["atomic_qa"]:
                 qid = qa.get("qa_id")
-                if qid and qid in qa_ids:
-                    # 注入 section_id，供检索侧下钻回填 QAItem.metadata
-                    entry = dict(qa)
-                    entry["section_id"] = section_id
-                    qa_map[qid] = entry
+                if qid:
+                    qa_map[qid] = {**qa, "section_id": sec["_id"]}
         return qa_map
 
 

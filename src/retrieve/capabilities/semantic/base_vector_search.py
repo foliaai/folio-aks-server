@@ -91,6 +91,7 @@ class BaseVectorSearch(BaseCapability):
             vectors=[query_vector],
             vector_field="vector",
             top_k=query.top_k,
+            output_fields=self._repository.scalar_output_fields,
             filter_expr=filter_expr,
             consistency_level=consistency_level_value,
         )

@@ -72,6 +72,7 @@ class BM25Search(BaseCapability):
             sparse_vectors=[query_sparse_vector],
             sparse_field="sparse_vector",
             top_k=query.top_k,
+            output_fields=self._repository.scalar_output_fields,
             filter_expr=filter_expr,
         )
 

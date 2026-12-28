@@ -21,6 +21,8 @@ class _FakeEmbedding:
 
 
 class _FakeRepo:
+    scalar_output_fields = ["id"]
+
     def search(self, **kwargs):
         return [[]]
 
