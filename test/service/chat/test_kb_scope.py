@@ -36,6 +36,7 @@ from src.db.mysql.models.conversation.chat_session import ChatSession
 from src.retrieve.capabilities.lexical._filter_helper import (
     resolve_chunk_ids_from_filters,
 )
+from src.retrieve.pipeline.types import RetrieveResponse
 from src.retrieve.types.query import MetadataFilter
 from src.retrieve.types.result import ChunkItem
 from src.service.chat.chat_service import ChatService
@@ -168,14 +169,7 @@ class KnowledgeScopeTest(IsolatedAsyncioTestCase):
     async def test_default_recall(self):
         """AC-P0-001: both tools include other contributors within the same readable set."""
         self.seed()
-        retrieve = AsyncMock(
-            return_value=SimpleNamespace(
-                direct_answer=None,
-                pinned_evidence=[],
-                items=[],
-                planner_model=None,
-            )
-        )
+        retrieve = AsyncMock(return_value=RetrieveResponse())
         kit = KnowledgeNavToolKit(
             [], user_id="me", retrieve_service=SimpleNamespace(retrieve=retrieve)
         )
@@ -370,13 +364,9 @@ class KnowledgeScopeTest(IsolatedAsyncioTestCase):
             ]
         )
         retrieve = AsyncMock(
-            return_value=SimpleNamespace(
+            return_value=RetrieveResponse(
                 items=[ChunkItem(chunk_id="c-team", score=1, text="Policy")],
-                pinned_evidence=[],
-                direct_answer=None,
-                planner_model=None,
-                route_plan=None,
-                recall_stats=None,
+                total_count=1,
             )
         )
         chat = ChatService(

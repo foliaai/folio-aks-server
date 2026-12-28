@@ -45,6 +45,8 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.service.knowledge.inline_scope import CatalogSelection
+
 
 # ============================================================
 # 事件枚举
@@ -262,6 +264,7 @@ class ChatTurnContext(BaseModel):
     user_id: str
     query: str
     documents_by_kb: dict[str, list[str]] = Field(default_factory=dict)
+    catalog_by_kb: dict[str, CatalogSelection] = Field(default_factory=dict)
     source_files: dict[str, dict[str, str]] = Field(default_factory=dict)
 
     mode: str
@@ -274,6 +277,8 @@ class ChatTurnContext(BaseModel):
     model: Optional[str] = None
     """显式选定的 LiteLLM 模型字符串；为 ``None`` 时由 ``model_preset`` 决定模型"""
     max_tool_rounds: int
+    enable_multimodal: bool = False
+    enabled_tools: List[str] = Field(default_factory=list)
     retrieve_top_k: int
     system_prompt: str
     knowledge_base_ids: List[str] = Field(default_factory=list)
@@ -336,17 +341,25 @@ class ChatTurnResult:
     tool_message_ids: List[str] = field(default_factory=list)
 
     rounds: int = 0                          # 实际 LLM 调用次数
+    model_usage: Dict[str, int] = field(default_factory=dict)
     tool_calls_count: int = 0                # 工具被调用的总次数
     tool_rounds: int = 0                     # 含工具调用的"批次"数
     citations_count: int = 0                 # 最终引用的 chunk 数
     context_shrinks: int = 0                 # 工具循环内触发预算收缩的次数
     final_finish_reason: str = "stop"
+    budget_stop_reason: Optional[str] = None
     error: Optional[str] = None
 
     total_time_ms: float = 0.0
+    scope_time_ms: float = 0.0
     retrieval_time_ms: float = 0.0
     llm_time_ms: float = 0.0
+    llm_round_ms: Dict[str, float] = field(default_factory=dict)
+    llm_first_token_ms_total: float = 0.0
+    llm_first_token_ms_max: float = 0.0
     tool_time_ms: float = 0.0
+    citation_time_ms: float = 0.0
+    persistence_time_ms: float = 0.0
 
 
 __all__ = [

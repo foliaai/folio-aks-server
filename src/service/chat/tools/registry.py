@@ -23,6 +23,9 @@ BUILTIN_NAV_SCHEMAS: List[ToolSchema] = [
 ]
 
 AGENT_ENABLED_TOOLS: Sequence[str] = (
+    "list_documents",
+    "get_knowledge_base_overview",
+    "get_document_info",
     "search_knowledge_base",
     "grep_chunks",
     "context_window",

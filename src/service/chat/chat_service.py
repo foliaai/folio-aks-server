@@ -54,9 +54,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
 
 from loguru import logger
 
@@ -84,7 +85,6 @@ from src.service.chat.chunk_alias_map import (
 )
 from src.service.chat.chunk_enricher import ChunkMeta, TurnEnrichCache
 from src.prompts.chat import (
-    DEFAULT_CHAT_SYSTEM,
     apply_token_window,
     build_chat_system_prompt,
     compose_chat_messages,
@@ -105,8 +105,13 @@ from src.service.chat.session_service import (
 from src.service.chat.title_service import TitleService
 from src.db.mysql.connection.factory import get_mysql_manager
 from src.service.chat.tools import KnowledgeNavToolKit
+from src.service.knowledge.catalog_answer import build_catalog_answer
+from src.service.knowledge.catalog_router import detect_catalog_intent
+from src.service.knowledge.grants import delegation
 from src.service.knowledge.inline_scope import resolve_inline_scope
-from src.service.chat.tools.registry import AGENT_ENABLED_TOOLS, agent_tools_schema
+from src.service.chat.retrieval_timing import build_retrieval_timing
+from src.service.chat.tool_policy import effective_agent_tools
+from src.service.chat.tools.registry import agent_tools_schema
 from src.service.chat.types import (
     ChatEvent,
     ChatEventType,
@@ -193,6 +198,16 @@ class ChatServiceConfig:
     后端会按模型 thinking_levels 钳位。前端不传时用该默认。"""
     default_max_tool_rounds: int = 5
 
+    # ---------- 工具循环执行预算 ----------
+    tool_loop_max_tool_calls: int = 12
+    """单轮内实际执行的工具调用总次数硬上限；0 表示不限制"""
+
+    tool_loop_time_budget_ms: float = 60000.0
+    """工具循环墙钟预算（含其间的 LLM 等待）；0 表示不限制"""
+
+    read_image_requires_visual_intent: bool = True
+    """``read_image_chunks`` 是否只在用户明确要求图片理解时暴露"""
+
     # ---------- @ 内联引用注入（方案A + 方案C）----------
     mention_inject_max_chars: int = 6000
     """方案A：单个 @ 文件全量注入正文的字符上限；超过则退化为方案C（仅提示 document_id）"""
@@ -226,6 +241,8 @@ class ChatServiceConfig:
         retrieval = chat_cfg.get("retrieval", {}) or {}
         history = chat_cfg.get("history", {}) or {}
         context = chat_cfg.get("context", {}) or {}
+        tool_loop = chat_cfg.get("tool_loop", {}) or {}
+        multimodal = chat_cfg.get("multimodal", {}) or {}
 
         inst = cls()
 
@@ -266,6 +283,18 @@ class ChatServiceConfig:
         inst.mention_inject_total_budget = int(
             chat_cfg.get(
                 "mention_inject_total_budget", inst.mention_inject_total_budget,
+            ),
+        )
+        inst.tool_loop_max_tool_calls = int(
+            tool_loop.get("max_tool_calls", inst.tool_loop_max_tool_calls),
+        )
+        inst.tool_loop_time_budget_ms = float(
+            tool_loop.get("time_budget_ms", inst.tool_loop_time_budget_ms),
+        )
+        inst.read_image_requires_visual_intent = bool(
+            multimodal.get(
+                "read_image_requires_visual_intent",
+                inst.read_image_requires_visual_intent,
             ),
         )
 
@@ -364,7 +393,7 @@ class ChatService:
     ) -> None:
         self._cfg = config or ChatServiceConfig()
         self._session_service = session_service or ChatSessionService()
-        self._retrieve_service = retrieve_service  # 延迟加载，见 _get_retrieve_service
+        self._retrieve_service = retrieve_service
         # TitleService 用 config 里指定的 preset；显式注入优先
         self._title_service = title_service or TitleService(
             model_preset=self._cfg.title_model_preset,
@@ -376,12 +405,18 @@ class ChatService:
     # 依赖装配（懒加载）
     # ============================================================
 
-    def _get_retrieve_service(self):
+    @property
+    def retrieve_service(self):
+        """启动预热和实际检索共享同一实例。"""
         if self._retrieve_service is None:
             from src.service.knowledge.retrieve_service import RetrieveService
 
             self._retrieve_service = RetrieveService()
         return self._retrieve_service
+
+    def release_retrieval(self) -> None:
+        """连接关闭后，下一次启动需重新绑定 Milvus 集合。"""
+        self._retrieve_service = None
 
     def _get_llm_client(
         self,
@@ -447,6 +482,8 @@ class ChatService:
         self,
         request: ChatRequest,
         session,
+        *,
+        metadata_only: bool,
     ) -> ChatTurnContext:
         """把请求级覆盖与会话默认合并成一份"本轮有效配置"。"""
         kb_ids = self._session_service.resolve_turn_kb_ids(
@@ -455,8 +492,6 @@ class ChatService:
         # ===== scope 摘要（v0.8.0）=====
         # 注意：sys_prompt 构造在 scope 解析之前，但 scope dict 构造需要解析结果。
         # 所以这里先把 sys_prompt 的最终构造放到 scope 解析之后；上面只准备 desc。
-        # Agent 模式：始终启用工具（与上下文计量共用 AGENT_ENABLED_TOOLS）
-        _enabled_tools = AGENT_ENABLED_TOOLS
         # model 字段优先级：request > session > None（None 时由 model_preset 决定）
         # 注意：``model`` 与 ``model_preset`` 并存——``model`` 选定具体模型，
         # ``model_preset`` 仍作为采样参数模板（temperature / max_tokens 等）。
@@ -484,7 +519,10 @@ class ChatService:
             if effective_folder_id or request.mentions:
                 raise ValueError("不能同时使用首页行内引用和会话目录范围")
             with get_mysql_manager().get_session() as db:
-                inline = resolve_inline_scope(db, session.user_id, kb_ids, request.query)
+                inline = resolve_inline_scope(
+                    db, session.user_id, kb_ids, request.query,
+                    metadata_only=metadata_only,
+                )
             kb_ids = inline.kb_ids
         if effective_folder_id:
             resolved = self._resolve_folder_document_ids(
@@ -507,6 +545,26 @@ class ChatService:
                 "document_count": len(scope_document_ids),
                 "knowledge_base_ids": kb_ids,
             }
+
+        delegated = delegation.get()
+        if delegated:
+            inline = delegated.scope
+            kb_ids = inline.kb_ids
+        effective_query = inline.query if inline and not delegated else request.query
+        effective_enable_multimodal = (
+            request.enable_multimodal
+            if request.enable_multimodal is not None
+            else bool(getattr(session, "enable_multimodal", False))
+        )
+        _enabled_tools = effective_agent_tools(
+            query=effective_query,
+            enable_multimodal=effective_enable_multimodal,
+            require_visual_intent=self._cfg.read_image_requires_visual_intent,
+        )
+        if delegated and delegated.metadata_only:
+            _enabled_tools = [name for name in _enabled_tools if name in {
+                "list_documents", "get_document_info", "get_knowledge_base_overview",
+            }]
 
         sys_prompt = (
             request.custom_system_prompt
@@ -551,8 +609,9 @@ class ChatService:
         return ChatTurnContext(
             session_id=session.session_id,
             user_id=session.user_id,
-            query=inline.query if inline else request.query,
+            query=effective_query,
             documents_by_kb=inline.documents if inline else {},
+            catalog_by_kb=inline.catalog if inline else {},
             source_files=inline.files if inline else {},
             mode=(
                 request.mode
@@ -571,6 +630,8 @@ class ChatService:
                 if request.max_tool_rounds is not None
                 else session.max_tool_rounds
             ),
+            enable_multimodal=effective_enable_multimodal,
+            enabled_tools=_enabled_tools,
             retrieve_top_k=request.retrieve_top_k or self._cfg.retrieve_top_k,
             system_prompt=sys_prompt,
             knowledge_base_ids=kb_ids,
@@ -1027,11 +1088,14 @@ class ChatService:
             )
             return
 
+        scope_t0 = time.perf_counter()
+        catalog_intent = None if delegation.get() else detect_catalog_intent(request.query)
         try:
-            ctx = self._resolve_turn_context(request, session)
+            ctx = self._resolve_turn_context(request, session, metadata_only=catalog_intent is not None)
         except ValueError as exc:
             yield ChatEvent(ChatEventType.ERROR, {"phase": "resolve_scope", "error": str(exc)})
             return
+        result.scope_time_ms = (time.perf_counter() - scope_t0) * 1000
         is_first_turn = (session.message_count or 0) == 0
 
         # turn 级 chunk 元数据缓存：同 chunk_id 在本 turn 内只查 4 张表 1 次。
@@ -1053,6 +1117,7 @@ class ChatService:
         # ---- 2) 持久化 user message ----
         user_msg_id = generate_message_id()
         result.user_message_id = user_msg_id
+        persist_user_t0 = time.perf_counter()
         try:
             await chat_message_repo.create(
                 creator=ctx.user_id,
@@ -1062,6 +1127,7 @@ class ChatService:
                 role=ChatRole.USER.value,
                 content=ctx.query,
             )
+            result.persistence_time_ms += (time.perf_counter() - persist_user_t0) * 1000
         except Exception as e:  # noqa: BLE001
             logger.error(f"写入 user 消息失败: {e}")
             yield ChatEvent(
@@ -1103,6 +1169,11 @@ class ChatService:
                 and (getattr(session, "thinking_level", None) or "off") != ctx.thinking_level
             ):
                 updates_payload["thinking_level"] = ctx.thinking_level
+            if (
+                request.enable_multimodal is not None
+                and bool(getattr(session, "enable_multimodal", False)) != request.enable_multimodal
+            ):
+                updates_payload["enable_multimodal"] = request.enable_multimodal
             if updates_payload:
                 self._session_service.update_session_settings(
                     session_id=ctx.session_id,
@@ -1123,7 +1194,100 @@ class ChatService:
             },
         )
 
-        # ---- 3) 加载历史（全量，按时间正序）----
+        # ---- 2c) 目录元数据轻量路径 ----
+        # 「有什么文档 / 多少文件 / 某文件是否存在」不需要语义检索或 LLM。
+        # 检测器保持保守：有任何内容问答语义都落入下面的常规 Agent 路径。
+        if catalog_intent is not None:
+            # 目录路径不能为编号正确性反过去加载整段 Mongo 对话正文；只投影
+            # assistant metadata 里的 alias additions，保持首轮/长会话都轻量。
+            try:
+                alias_rows = await self._session_service.load_alias_metadata(
+                    session_id=ctx.session_id,
+                    limit=self._cfg.history_load_limit,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"加载 alias metadata 异常，按空历史继续: {e}")
+                alias_rows = []
+            try:
+                alias_map = rebuild_alias_map_from_history(alias_rows)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"alias_map 重建失败（按空 map 继续）: {e}")
+                alias_map = NavAliasMap()
+
+            try:
+                catalog_answer = await build_catalog_answer(
+                    ctx=ctx,
+                    intent=catalog_intent,
+                    alias_map=alias_map,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"知识目录查询失败: {e}")
+                yield ChatEvent(
+                    ChatEventType.ERROR,
+                    {"phase": "catalog_metadata", "error": str(e)},
+                )
+                result.error = str(e)
+                return
+
+            assistant_msg_id = generate_message_id()
+            assistant_msg_ids: List[str] = []
+            tool_msg_ids: List[str] = []
+            yield ChatEvent(
+                ChatEventType.CONTENT_DELTA,
+                {"text": catalog_answer.text},
+            )
+            catalog_resp = LLMResponse(
+                content=catalog_answer.text,
+                model="catalog-metadata",
+                finish_reason="stop",
+            )
+            persist_t0 = time.perf_counter()
+            await self._persist_assistant(
+                ctx=ctx,
+                message_id=assistant_msg_id,
+                resp=catalog_resp,
+                citations=catalog_answer.citations,
+                alias_map=alias_map,
+            )
+            result.persistence_time_ms += (time.perf_counter() - persist_t0) * 1000
+            assistant_msg_ids.append(assistant_msg_id)
+            citation_payload = [c.model_dump() for c in catalog_answer.citations]
+            yield ChatEvent(
+                ChatEventType.MESSAGE_DONE,
+                {
+                    "message_id": assistant_msg_id,
+                    "role": "assistant",
+                    "round": 0,
+                    "finish_reason": "stop",
+                    "tool_calls_count": 0,
+                    "answer_kind": "catalog",
+                    "citations_count": len(citation_payload),
+                    "citations": citation_payload,
+                    "has_thinking": False,
+                    "thinking_ms": None,
+                    "usage": {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "cached_tokens": 0,
+                    },
+                },
+            )
+            result.final_finish_reason = "stop"
+            yield await self._finish_turn_event(
+                ctx=ctx,
+                request=request,
+                result=result,
+                assistant_msg_ids=assistant_msg_ids,
+                tool_msg_ids=tool_msg_ids,
+                supplemented=[],
+                is_first_turn=is_first_turn,
+                total_start=total_start,
+                citations_count_override=len(citation_payload),
+            )
+            return
+
+        # ---- 2e) 常规 Agent 路径：加载完整历史并重建 session 级 alias map ----
         try:
             history_full = await self._session_service.load_full_history(
                 session_id=ctx.session_id,
@@ -1135,10 +1299,6 @@ class ChatService:
             logger.warning(f"加载历史异常，按空历史继续: {e}")
             history_full = []
 
-        # 硬约束：alias_map / turn_citations 必须用压缩前全量 history 重建。
-        # 二者是纯服务端内存结构，不进 LLM 上下文；若在 _apply_context_compression
-        # 之后重建，被 summarized 的 assistant.metadata.alias_additions / citations
-        # 会丢失，导致压缩后新轮引用旧 [cN] 死链或错链。
         try:
             alias_map = rebuild_alias_map_from_history(history_full)
             logger.debug(
@@ -1157,7 +1317,8 @@ class ChatService:
                     if c.chunk_id:
                         turn_citations[c.chunk_id] = c
 
-        # 应用已持久化的摘要压缩：跳过 summarized=true 的旧消息，保留最新 summary
+        # ---- 3) 应用已持久化的摘要压缩：跳过 summarized=true 的旧消息，保留最新 summary ----
+        # 硬约束：alias_map / turn_citations 已在压缩前用全量 history 重建。
         history = self._apply_context_compression(history_full)
 
         # ---- 4) 收敛历史（ContextBudgeter + Cursor 式持久化摘要压缩）----
@@ -1179,6 +1340,10 @@ class ChatService:
             ctx.query
             + await self._build_references_block(references, alias_map=alias_map)
         )
+        delegated = delegation.get()
+        if delegated and delegated.prior_chunks:
+            aliases = alias_map.alias_for_many(delegated.prior_chunks)
+            user_message_for_llm += "\n已定位片段，可按需补读：" + ", ".join(aliases)
 
         budgeter = self._get_context_budgeter()
         reserved = budgeter.resolve_reserved_output(
@@ -1274,15 +1439,19 @@ class ChatService:
         kit = KnowledgeNavToolKit(
             supplemented_items=supplemented,
             alias_map=alias_map,
-            retrieve_service=self._get_retrieve_service(),
+            retrieve_service=self.retrieve_service,
             on_progress=_on_search_progress,
             user_id=ctx.user_id,
             knowledge_base_ids=ctx.knowledge_base_ids,
             scope_document_ids=ctx.scope_document_ids,
             documents_by_kb=ctx.documents_by_kb,
+            catalog_by_kb=ctx.catalog_by_kb,
             scope_kind=ctx.scope_kind,
             scope_label=ctx.folder_id,
+            scope_folder_id=ctx.folder_id,
+            include_subfolders=ctx.include_subfolders,
             enable_route_planner=ctx.enable_route_plan,
+            enabled_tools=ctx.enabled_tools,
         )
         assistant_msg_ids: List[str] = []
         tool_msg_ids: List[str] = []
@@ -1310,7 +1479,6 @@ class ChatService:
                 )
                 reasoning_effort = raw_level
 
-        llm_start = time.perf_counter()
         try:
             async for ev in self._run_loop_real(
                 ctx=ctx,
@@ -1340,11 +1508,36 @@ class ChatService:
                 {"phase": "llm_loop", "error": str(e)},
             )
             result.error = str(e)
-        result.llm_time_ms = (time.perf_counter() - llm_start) * 1000 - result.tool_time_ms
+        # llm_time_ms 按各次模型流的墙钟逐项累计；不再用循环总时长倒挤。
 
         # ---- 8) 收尾：touch session + turn.done ----
-        result.assistant_message_ids = assistant_msg_ids
-        result.tool_message_ids = tool_msg_ids
+        yield await self._finish_turn_event(
+            ctx=ctx,
+            request=request,
+            result=result,
+            assistant_msg_ids=assistant_msg_ids,
+            tool_msg_ids=tool_msg_ids,
+            supplemented=supplemented,
+            is_first_turn=is_first_turn,
+            total_start=total_start,
+        )
+
+    async def _finish_turn_event(
+        self,
+        *,
+        ctx: ChatTurnContext,
+        request: ChatRequest,
+        result: ChatTurnResult,
+        assistant_msg_ids: List[str],
+        tool_msg_ids: List[str],
+        supplemented: List[ChunkItem],
+        is_first_turn: bool,
+        total_start: float,
+        citations_count_override: Optional[int] = None,
+    ) -> ChatEvent:
+        """执行轮次收尾副作用并构造 ``turn.done`` 事件。"""
+        result.assistant_message_ids = list(assistant_msg_ids)
+        result.tool_message_ids = list(tool_msg_ids)
         new_msg_count = 1 + len(assistant_msg_ids) + len(tool_msg_ids)
         try:
             self._session_service.touch_session(
@@ -1353,10 +1546,8 @@ class ChatService:
         except Exception as e:  # noqa: BLE001
             logger.warning(f"touch session 失败: {e}")
 
-        # ---- 9) 后台异步起标题（仅首轮） ----
         if is_first_turn and assistant_msg_ids and not request.skip_title:
             try:
-                # 取首条 assistant 文本作为助手回复输入
                 first_asst_text = await self._fetch_first_assistant_text(
                     assistant_msg_ids[0],
                 )
@@ -1371,8 +1562,12 @@ class ChatService:
                 logger.debug(f"调度起标题任务失败（忽略）: {e}")
 
         result.total_time_ms = (time.perf_counter() - total_start) * 1000
-        result.citations_count = self._merge_citations_count([], supplemented)
-        yield ChatEvent(
+        result.citations_count = (
+            citations_count_override
+            if citations_count_override is not None
+            else self._merge_citations_count([], supplemented)
+        )
+        return ChatEvent(
             ChatEventType.TURN_DONE,
             {
                 "session_id": ctx.session_id,
@@ -1380,15 +1575,23 @@ class ChatService:
                 "assistant_message_ids": result.assistant_message_ids,
                 "tool_message_ids": result.tool_message_ids,
                 "rounds": result.rounds,
+                "model_usage": result.model_usage,
                 "tool_rounds": result.tool_rounds,
                 "tool_calls_count": result.tool_calls_count,
                 "citations_count": result.citations_count,
                 "context_shrinks": result.context_shrinks,
                 "finish_reason": result.final_finish_reason,
+                "budget_stop_reason": result.budget_stop_reason,
                 "total_time_ms": result.total_time_ms,
+                "scope_time_ms": result.scope_time_ms,
                 "retrieval_time_ms": result.retrieval_time_ms,
                 "llm_time_ms": result.llm_time_ms,
+                "llm_round_ms": result.llm_round_ms,
+                "llm_first_token_ms_total": result.llm_first_token_ms_total,
+                "llm_first_token_ms_max": result.llm_first_token_ms_max,
                 "tool_time_ms": result.tool_time_ms,
+                "citation_time_ms": result.citation_time_ms,
+                "persistence_time_ms": result.persistence_time_ms,
                 "error": result.error,
             },
         )
@@ -1396,6 +1599,62 @@ class ChatService:
     # ============================================================
     # 主循环（Agent 工具循环）
     # ============================================================
+
+    def _tool_batch_budget_reason(
+        self,
+        *,
+        ctx: ChatTurnContext,
+        result: ChatTurnResult,
+        pending_tool_calls: int,
+        loop_started_at: float,
+    ) -> Optional[str]:
+        """返回阻止下一批工具执行的预算原因；未触顶返回 ``None``。"""
+        max_rounds = int(ctx.max_tool_rounds or 0)
+        if max_rounds > 0 and result.tool_rounds >= max_rounds:
+            return "max_tool_rounds"
+
+        max_calls = int(self._cfg.tool_loop_max_tool_calls or 0)
+        if (
+            max_calls > 0
+            and result.tool_calls_count + pending_tool_calls > max_calls
+        ):
+            return "max_tool_calls"
+
+        time_budget_ms = float(self._cfg.tool_loop_time_budget_ms or 0)
+        if time_budget_ms > 0:
+            elapsed_ms = (time.perf_counter() - loop_started_at) * 1000
+            if elapsed_ms >= time_budget_ms:
+                return "time_budget"
+        return None
+
+    @staticmethod
+    def _budget_reason_label(reason: str) -> str:
+        return {
+            "max_tool_rounds": "工具批次数上限",
+            "max_tool_calls": "工具调用次数上限",
+            "time_budget": "检索耗时预算",
+            "duplicate_tool_batch": "重复工具调用",
+        }.get(reason, "工具执行预算")
+
+    @staticmethod
+    def _tool_call_signature(tc: ToolCall) -> str:
+        try:
+            args = json.dumps(
+                tc.arguments or {}, ensure_ascii=False, sort_keys=True, default=str,
+            )
+        except Exception:  # noqa: BLE001
+            args = repr(tc.arguments)
+        return f"{tc.name}:{args}"
+
+    @classmethod
+    def _budget_finalization_instruction(cls, reason: str) -> str:
+        label = cls._budget_reason_label(reason)
+        return (
+            f"系统提示：本轮{label}已触发，不能继续执行新的工具调用。"
+            "请立即只基于已经返回的资料回答用户问题；已有证据不足时，"
+            "明确说明哪些关键信息无法确认，不要猜测，不要编造新的引用编号。"
+            "引用已经返回的资料时继续原样使用对应的 [cN] 标记。"
+        )
 
     async def _run_loop_real(
         self,
@@ -1420,11 +1679,10 @@ class ChatService:
     ) -> AsyncIterator[ChatEvent]:
         """Agent 工具循环执行体
 
-        循环**不设轮数上限**：每一轮流式拉取 LLM 输出，若模型返回
-        ``tool_calls`` 则并行执行工具并把结果拼回 messages 进入下一轮；
-        若模型返回纯文本（无 tool_calls）则持久化后退出。何时停止检索
-        完全交给 LLM 自主决策（system prompt 里的"何时停止检索"约束负责
-        引导其在拿到充分证据后立即作答）。
+        每一轮流式拉取 LLM 输出，若模型返回 ``tool_calls`` 则先经过硬预算
+        检查，再并行执行工具并把结果拼回 messages 进入下一轮；若模型返回纯文本
+        （无 tool_calls）则持久化后退出。预算触发或整批重复调用不产生新证据时，
+        会做一次无工具的强制收尾，保证循环一定终止。
         """
 
         budgeter = self._get_context_budgeter()
@@ -1433,9 +1691,19 @@ class ChatService:
         )
 
         round_idx = 0
+        loop_started_at = time.perf_counter()
+        time_budget_ms = float(self._cfg.tool_loop_time_budget_ms or 0)
+        tool_deadline_at = (
+            loop_started_at + time_budget_ms / 1000
+            if time_budget_ms > 0
+            else None
+        )
+        forced_finalize = False
+        executed_tool_signatures: Set[str] = set()
         while True:
             assistant_msg_id = generate_message_id()
             acc = StreamAccumulator(model=client.model)
+            active_tools_schema = None if forced_finalize else tools_schema
 
             # ---- 每次 LLM 调用前重做预算 ----
             # 循环不设轮数上限，每轮追加的工具结果都会推高用量；单条 32K 硬顶
@@ -1446,7 +1714,7 @@ class ChatService:
                     shrink = budgeter.shrink_messages_to_fit(
                         messages,
                         model=client.model,
-                        tools_schema=tools_schema,
+                        tools_schema=active_tools_schema,
                         reserved_output_tokens=reserved,
                         floor_tokens=self._cfg.tool_output_floor_tokens,
                     )
@@ -1484,16 +1752,20 @@ class ChatService:
             # 流式拉一轮；思考墙钟从首个 thinking.delta 计到 content/tool 开始
             thinking_started_at: Optional[float] = None
             thinking_ms: Optional[float] = None
+            llm_round_t0 = time.perf_counter()
+            first_token_at: Optional[float] = None
             try:
                 stream = client.astream(
                     messages=messages,
-                    tools=tools_schema,
-                    tool_choice="auto" if tools_schema else None,
+                    tools=active_tools_schema,
+                    tool_choice="auto" if active_tools_schema else None,
                     reasoning_effort=reasoning_effort,
                     max_tokens=self._cfg.max_completion_tokens,
                 )
                 async for chunk in stream:
                     for sev in acc.feed(chunk):
+                        if first_token_at is None:
+                            first_token_at = time.perf_counter()
                         thinking_started_at, thinking_ms = (
                             self._update_thinking_span(
                                 thinking_started_at,
@@ -1516,18 +1788,47 @@ class ChatService:
                 return
 
             resp = acc.finalize()
+            round_ms = (time.perf_counter() - llm_round_t0) * 1000
+            result.llm_round_ms[str(result.rounds + 1)] = round_ms
+            result.llm_time_ms += round_ms
+            if first_token_at is not None:
+                first_token_ms = max(0.0, (first_token_at - llm_round_t0) * 1000)
+                result.llm_first_token_ms_total += first_token_ms
+                result.llm_first_token_ms_max = max(
+                    result.llm_first_token_ms_max, first_token_ms,
+                )
             if thinking_started_at is not None and thinking_ms is None:
                 thinking_ms = max(
                     0.0, (time.perf_counter() - thinking_started_at) * 1000,
                 )
             result.rounds += 1
+            # A paid response may be discarded by the tool budget before message.done.
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens"):
+                result.model_usage[key] = result.model_usage.get(key, 0) + int(getattr(resp.usage, key, 0) or 0)
 
             # 把本轮 assistant 拼回 messages（继续下一轮 / 收尾用）
             messages.append(_assistant_message(resp))
 
+            # 预算收尾调用不再提供工具 schema。个别提供方仍可能违规返回
+            # tool_calls；此时必须丢弃调用请求，保证预算状态机一定终止。
+            if forced_finalize and resp.tool_calls:
+                logger.warning(
+                    f"预算收尾轮仍返回 tool_calls，已丢弃: round={round_idx}, "
+                    f"count={len(resp.tool_calls)}"
+                )
+                resp.tool_calls = []
+                resp.finish_reason = "stop"
+                if not (resp.content or "").strip():
+                    resp.content = (
+                        "检索预算已用完。根据当前已收集的资料，仍不足以可靠确认答案；"
+                        "请缩小问题范围或稍后重试。"
+                    )
+                messages[-1] = _assistant_message(resp)
+
             # ---- 分支 A: 无 tool_calls → 直接持久化 + message.done + 退出 ----
             if not resp.tool_calls:
                 # 本 turn 内工具已累计补充的 chunk（多轮时后续轮仍可能引用 [c1]）
+                citation_t0 = time.perf_counter()
                 citations_this_round = await self._build_citations_for_round(
                     seed_hits=seed_hits,
                     added_chunks=supplemented,
@@ -1535,6 +1836,7 @@ class ChatService:
                     alias_map=alias_map,
                     extra_citations=list((turn_citations or {}).values()),
                 )
+                result.citation_time_ms += (time.perf_counter() - citation_t0) * 1000
                 # 累计跨轮引用（保留全量，供后续 turn 解析 [cN]）
                 if turn_citations is not None:
                     for c in citations_this_round:
@@ -1546,6 +1848,7 @@ class ChatService:
                 citations_for_display = self._filter_cited_only(
                     resp.content or "", citations_this_round,
                 )
+                persist_t0 = time.perf_counter()
                 await self._persist_assistant(
                     ctx=ctx,
                     message_id=assistant_msg_id,
@@ -1555,6 +1858,7 @@ class ChatService:
                     kit=kit,
                     thinking_ms=thinking_ms,
                 )
+                result.persistence_time_ms += (time.perf_counter() - persist_t0) * 1000
                 assistant_msg_ids.append(assistant_msg_id)
                 yield ChatEvent(
                     ChatEventType.MESSAGE_DONE,
@@ -1585,12 +1889,62 @@ class ChatService:
             # 注意事件顺序仍然是：(content/tool_call stream) → message.done →
             #                    tool_call.completed × N → tool_round.done，
             # 前端 useKnowledgeChat 的 lastAssistantIdRef 逻辑依赖该顺序。
+            budget_reason = self._tool_batch_budget_reason(
+                ctx=ctx,
+                result=result,
+                pending_tool_calls=len(resp.tool_calls),
+                loop_started_at=loop_started_at,
+            )
+            if not budget_reason:
+                signatures = [self._tool_call_signature(tc) for tc in resp.tool_calls]
+                if all(sig in executed_tool_signatures for sig in signatures):
+                    budget_reason = "duplicate_tool_batch"
+            else:
+                signatures = [self._tool_call_signature(tc) for tc in resp.tool_calls]
+            if budget_reason:
+                # 未执行的 tool_call 不进入历史：否则必须为它伪造 tool 结果，
+                # 下游会把「没执行过」误读成「执行过但失败」。移除该 assistant
+                # 消息后追加一条控制消息，做一次无工具的强制收尾。
+                messages.pop()
+                result.budget_stop_reason = budget_reason
+                forced_finalize = True
+                messages.append({
+                    "role": "user",
+                    "content": self._budget_finalization_instruction(budget_reason),
+                })
+                logger.warning(
+                    f"工具执行预算触发: reason={budget_reason}, round={round_idx}, "
+                    f"tool_rounds={result.tool_rounds}, "
+                    f"tool_calls={result.tool_calls_count}"
+                )
+                for tc in resp.tool_calls:
+                    yield ChatEvent(
+                        ChatEventType.TOOL_CALL_COMPLETED,
+                        {
+                            "id": tc.id,
+                            "name": tc.name,
+                            "args": tc.arguments,
+                            "result_brief": (
+                                f"未执行：{self._budget_reason_label(budget_reason)}已触发"
+                            ),
+                            "items_added": 0,
+                            "time_ms": 0.0,
+                            "skipped": True,
+                        },
+                    )
+                continue
+
             result.tool_rounds += 1
             result.tool_calls_count += len(resp.tool_calls)
+            executed_tool_signatures.update(signatures)
             tool_t0 = time.perf_counter()
             # 启动工具并行执行，同时消费检索进度队列
             tool_task = asyncio.create_task(
-                self._exec_tools_parallel(kit, resp.tool_calls)
+                self._exec_tools_parallel(
+                    kit,
+                    resp.tool_calls,
+                    deadline_at=tool_deadline_at,
+                )
             )
             if search_progress_queue is not None:
                 while not tool_task.done():
@@ -1690,6 +2044,7 @@ class ChatService:
                             cb["file_id"] = meta.file_id
                             cb["file_name"] = meta.file_name
 
+            citation_t0 = time.perf_counter()
             citations_this_round = await self._build_citations_for_round(
                 seed_hits=seed_hits,
                 added_chunks=supplemented,
@@ -1697,6 +2052,7 @@ class ChatService:
                 alias_map=alias_map,
                 extra_citations=list((turn_citations or {}).values()),
             )
+            result.citation_time_ms += (time.perf_counter() - citation_t0) * 1000
             if turn_citations is not None:
                 for c in citations_this_round:
                     if c.chunk_id:
@@ -1705,6 +2061,7 @@ class ChatService:
             citations_for_display = self._filter_cited_only(
                 resp.content or "", citations_this_round,
             )
+            persist_t0 = time.perf_counter()
             await self._persist_assistant(
                 ctx=ctx,
                 message_id=assistant_msg_id,
@@ -1715,6 +2072,7 @@ class ChatService:
                 kit=kit,
                 thinking_ms=thinking_ms,
             )
+            result.persistence_time_ms += (time.perf_counter() - persist_t0) * 1000
             assistant_msg_ids.append(assistant_msg_id)
 
             yield ChatEvent(
@@ -1746,12 +2104,16 @@ class ChatService:
                     "tool_call_id": tc.id,
                     "content": content,
                 })
+                persist_tool_t0 = time.perf_counter()
                 await self._persist_tool_message(
                     ctx=ctx,
                     message_id=tool_msg_id,
                     tc=tc,
                     content=content,
                 )
+                result.persistence_time_ms += (
+                    time.perf_counter() - persist_tool_t0
+                ) * 1000
                 tool_msg_ids.append(tool_msg_id)
 
                 brief = content or ""
@@ -1780,6 +2142,12 @@ class ChatService:
                         completed_event["retrieval_params"] = search_result[1]
                         if len(search_result) > 2 and search_result[2] is not None:
                             completed_event["recall_stats"] = search_result[2]
+                        retrieval_timing = build_retrieval_timing(
+                            search_result[1],
+                            search_result[2] if len(search_result) > 2 else None,
+                        )
+                        if retrieval_timing:
+                            completed_event["retrieval_timing"] = retrieval_timing
                 if kit:
                     execution_model = kit.execution_model_for(tc.id)
                     if execution_model:
@@ -1803,6 +2171,8 @@ class ChatService:
     async def _exec_tools_parallel(
         kit: KnowledgeNavToolKit,
         tool_calls: List[ToolCall],
+        *,
+        deadline_at: Optional[float] = None,
     ) -> List[Tuple[ToolCall, str, int, float]]:
         """并行执行多个 tool_calls；返回 ``[(tc, content, items_added, time_ms), ...]``"""
 
@@ -1811,7 +2181,24 @@ class ChatService:
             if not kit.has(tc.name):
                 text = f"未知工具或未启用: {tc.name}"
             else:
-                text = await kit.call(tc.name, tc.arguments, tool_call_id=tc.id)
+                try:
+                    if deadline_at is None:
+                        text = await kit.call(tc.name, tc.arguments, tool_call_id=tc.id)
+                    else:
+                        remaining = deadline_at - time.perf_counter()
+                        if remaining <= 0:
+                            text = f"{tc.name} 未执行：工具循环时间预算已耗尽"
+                        else:
+                            text = await asyncio.wait_for(
+                                kit.call(tc.name, tc.arguments, tool_call_id=tc.id),
+                                timeout=remaining,
+                            )
+                except asyncio.TimeoutError:
+                    text = f"{tc.name} 执行超时：已达到工具循环时间预算"
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    text = f"{tc.name} 执行异常: {e}"
             elapsed = (time.perf_counter() - t0) * 1000
             added = kit.items_added_for(tc.id)  # noqa: SLF001
             return tc, text, added, elapsed
@@ -1932,6 +2319,12 @@ class ChatService:
                         extra_kwargs["retrieval_params"] = sr[1]
                         if len(sr) > 2 and sr[2] is not None:
                             extra_kwargs["recall_stats"] = sr[2]
+                        retrieval_timing = build_retrieval_timing(
+                            sr[1],
+                            sr[2] if len(sr) > 2 else None,
+                        )
+                        if retrieval_timing:
+                            extra_kwargs["retrieval_timing"] = retrieval_timing
                 if tc_time_ms is not None:
                     extra_kwargs["time_ms"] = tc_time_ms
                 if execution_model:

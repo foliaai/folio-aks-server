@@ -139,6 +139,21 @@ def format_pinned_search_for_llm(
     return "\n\n".join(parts)
 
 
+def search_request(kit: KnowledgeNavToolKit, query_text: str, top_k: int, chunk_type: Optional[str]):
+    from src.retrieve.pipeline.types import RetrieveRequest
+    from src.service.knowledge.kb_access import build_kb_scoped_filter
+    from src.service.knowledge.tombstone import exclude_deleted
+
+    filters = build_kb_scoped_filter(kit.user_id, None, knowledge_base_ids=list(kit.knowledge_base_ids or []),
+                                     chunk_type=chunk_type)
+    if kit.scope_document_ids:
+        filters.document_ids = list(kit.scope_document_ids)
+    filters.documents_by_kb = kit.documents_by_kb
+    exclude_deleted(filters)
+    return RetrieveRequest(query_text=query_text, filters=filters, top_k=top_k,
+                           conversation_context=None, enable_route_planner=kit.enable_route_planner)
+
+
 async def handle(
     kit: KnowledgeNavToolKit,
     query_text: str,
@@ -148,34 +163,13 @@ async def handle(
     if kit.retrieve_service is None:
         return "search_knowledge_base: 检索服务不可用。"
 
-    from src.retrieve.pipeline.types import RetrieveRequest
-    from src.service.knowledge.kb_access import build_kb_scoped_filter
-    from src.service.knowledge.tombstone import exclude_deleted
-
     # 可见性分流：共享库（team/public）向量按 kb 隔离，不能带 user_id 过滤
     # （否则只能检索到自己上传的部分）；会话绑定的库已不可访问时软降级。
     # 多 kb 会话按全量列表过滤（knowledge_base_id in [...]），不再只取第一个
     try:
-        filters = build_kb_scoped_filter(
-            kit.user_id,
-            None,
-            knowledge_base_ids=list(kit.knowledge_base_ids or []),
-            chunk_type=chunk_type,
-        )
+        request = search_request(kit, query_text, top_k, chunk_type)
     except Exception:
         return "search_knowledge_base: 当前会话绑定的知识库已不可访问。"
-    if kit.scope_document_ids:
-        filters.document_ids = list(kit.scope_document_ids)
-    filters.documents_by_kb = kit.documents_by_kb
-    exclude_deleted(filters)
-
-    request = RetrieveRequest(
-        query_text=query_text,
-        filters=filters,
-        top_k=top_k,
-        conversation_context=None,
-        enable_route_planner=getattr(kit, "enable_route_planner", False),
-    )
 
     async def on_progress(stage: str) -> None:
         await kit.emit_progress(stage, channel="retrieval")
@@ -201,6 +195,8 @@ async def handle(
             params: Dict[str, Any] = {
                 "query_text": query_text,
                 "top_k": top_k,
+                "execution_time_ms": response.execution_time_ms,
+                "phase_timings": response.phase_timings.model_dump(exclude_none=True),
             }
             if chunk_type:
                 params["chunk_type"] = chunk_type

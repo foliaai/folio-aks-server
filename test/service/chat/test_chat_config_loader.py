@@ -86,6 +86,8 @@ def test_from_config_manager_full_load() -> bool:
             "default_max_tool_rounds": 8,
             "max_completion_tokens": 1024,
             "retrieval": {"top_k": 16},
+            "tool_loop": {"max_tool_calls": 9, "time_budget_ms": 45000},
+            "multimodal": {"read_image_requires_visual_intent": False},
             "history": {
                 "max_messages": 60,
                 "max_tokens": 12000,
@@ -106,6 +108,9 @@ def test_from_config_manager_full_load() -> bool:
     assert cfg.context_window_tokens == 12000
     assert cfg.summary_compress_threshold_ratio == 0.85
     assert cfg.summary_keep_recent_turns == 6
+    assert cfg.tool_loop_max_tool_calls == 9
+    assert cfg.tool_loop_time_budget_ms == 45000
+    assert cfg.read_image_requires_visual_intent is False
     _ok("所有字段读取 + 类型转换正确")
     return True
 

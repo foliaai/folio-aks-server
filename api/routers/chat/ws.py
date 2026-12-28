@@ -48,7 +48,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -80,7 +79,7 @@ router = APIRouter(tags=["Chat / WebSocket"])
 _chat_service: Optional[ChatService] = None
 
 
-def _get_chat_service() -> ChatService:
+def get_chat_service() -> ChatService:
     """模块级单例。
 
     生产环境用 ``ChatServiceConfig.from_config_manager()`` 装配——运行参数与
@@ -178,7 +177,7 @@ async def _run_chat_turn(
         include_subfolders=payload.include_subfolders,
     )
 
-    service = _get_chat_service()
+    service = get_chat_service()
     try:
         async for ev in service.chat_stream(request):
             await session.send_frame(chat_event_to_server_frame(ev))
