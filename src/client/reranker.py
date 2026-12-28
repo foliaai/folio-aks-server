@@ -21,7 +21,9 @@
 =================================================="""
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import asyncio
+import math
+from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
 from pydantic import BaseModel, Field
@@ -85,7 +87,10 @@ class RerankerClient:
         self.model_name: str = merged["model"]
         self.api_base: Optional[str] = merged.get("api_base")
         self.api_key: Optional[str] = merged.get("api_key")
-        self.batch_size: int = int(merged.get("batch_size", 16))
+        self.batch_size = int(merged["batch_size"])
+        self.max_concurrent = int(merged["max_concurrent"])
+        if self.batch_size < 1 or self.max_concurrent < 1:
+            raise ValueError("Reranker batch_size 和 max_concurrent 必须大于 0")
         self.default_top_k: int = int(merged.get("top_k", 10))
         self.timeout: float = float(merged.get("timeout", 30.0))
         self.extra_params: Dict[str, Any] = dict(merged.get("extra_params") or {})
@@ -93,6 +98,7 @@ class RerankerClient:
         logger.info(
             f"RerankerClient 初始化完成 - model={self.model_name} "
             f"api_base={self.api_base or '(env/default)'} batch={self.batch_size} "
+            f"max_concurrent={self.max_concurrent} "
             f"top_k={self.default_top_k} timeout={self.timeout}s"
         )
 
@@ -168,21 +174,38 @@ class RerankerClient:
         self._validate_inputs(query, documents)
         target_k = top_k or self.default_top_k
 
-        all_results: List[RerankResult] = []
-        for offset in range(0, len(documents), self.batch_size):
-            batch = documents[offset : offset + self.batch_size]
-            resp = await litellm.arerank(
-                model=self.model_name,
-                query=query,
-                documents=batch,
-                top_n=len(batch),
-                api_base=self.api_base,
-                api_key=self.api_key,
-                timeout=self.timeout,
-                **self.extra_params,
-            )
-            all_results.extend(self._parse(resp, batch, offset))
+        batches: List[Tuple[int, List[str]]] = [
+            (offset, documents[offset : offset + self.batch_size])
+            for offset in range(0, len(documents), self.batch_size)
+        ]
+        semaphore = asyncio.Semaphore(min(self.max_concurrent, len(batches)))
 
+        async def run_batch(offset: int, batch: List[str]) -> List[RerankResult]:
+            async with semaphore:
+                resp = await litellm.arerank(
+                    model=self.model_name,
+                    query=query,
+                    documents=batch,
+                    top_n=len(batch),
+                    api_base=self.api_base,
+                    api_key=self.api_key,
+                    timeout=self.timeout,
+                    **self.extra_params,
+                )
+            return self._parse(resp, batch, offset)
+
+        tasks = [
+            asyncio.create_task(run_batch(offset, batch))
+            for offset, batch in batches
+        ]
+        try:
+            batch_results = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        all_results = [item for batch in batch_results for item in batch]
         all_results.sort(key=lambda r: r.score, reverse=True)
         return all_results[:target_k]
 
@@ -200,34 +223,31 @@ class RerankerClient:
         original_docs: List[str],
         batch_offset: int,
     ) -> List[RerankResult]:
-        try:
-            data = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
-        except Exception:
-            data = resp  # type: ignore[assignment]
-
-        results_raw = (
-            data.get("results") if isinstance(data, dict) else None
-        )
-        if results_raw is None:
-            raise ValueError(f"LiteLLM rerank 返回无 results 字段: {data!r}")
+        data = resp.model_dump() if hasattr(resp, "model_dump") else resp
+        results_raw = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(results_raw, list) or len(results_raw) != len(original_docs):
+            raise ValueError(f"Reranker 返回结果不完整，预期 {len(original_docs)} 条")
 
         parsed: List[RerankResult] = []
+        seen: set[int] = set()
         for item in results_raw:
             if not isinstance(item, dict):
-                continue
-            local_idx = int(item.get("index", 0))
-            # 部分 provider 返回 ``relevance_score``，部分返回 ``score``
-            score = item.get("relevance_score", item.get("score", 0.0))
-            text = (
-                original_docs[local_idx]
-                if 0 <= local_idx < len(original_docs)
-                else ""
-            )
+                raise ValueError("Reranker 返回的单条结果格式错误")
+            # 必须先校验批内编号，否则越界编号加上偏移后可能指向另一批正文。
+            local_idx = item.get("index")
+            if type(local_idx) is not int or not 0 <= local_idx < len(original_docs):
+                raise ValueError("Reranker 返回的批内编号缺失或非法")
+            if local_idx in seen:
+                raise ValueError(f"Reranker 返回重复编号: {local_idx}")
+            seen.add(local_idx)
+            score = item.get("relevance_score", item.get("score"))
+            if type(score) not in (int, float) or not math.isfinite(score):
+                raise ValueError(f"Reranker 编号 {local_idx} 的分数缺失或非法")
             parsed.append(
                 RerankResult(
                     index=local_idx + batch_offset,
                     score=float(score),
-                    text=text,
+                    text=original_docs[local_idx],
                 )
             )
         return parsed
@@ -261,6 +281,7 @@ class RerankerClient:
             "model": self.model_name,
             "api_base": self.api_base,
             "batch_size": self.batch_size,
+            "max_concurrent": self.max_concurrent,
             "top_k": self.default_top_k,
             "timeout": self.timeout,
         }

@@ -651,7 +651,8 @@ class ConfigManager:
             raise ValueError(f"未知 reranker preset '{chosen}'，可用: {available}")
 
         merged: Dict[str, Any] = {
-            "batch_size": section.get("batch_size", 16),
+            "batch_size": section.get("batch_size", 32),
+            "max_concurrent": section.get("max_concurrent", 2),
             "top_k": section.get("top_k", 10),
             "timeout": section.get("timeout", 30.0),
         }

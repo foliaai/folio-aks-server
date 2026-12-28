@@ -412,7 +412,9 @@ max_retry_delay = 10.0
 # 默认 preset 名称
 default_preset = "local_rerank"
 # 单批次发往 Reranker 的文档数量
-batch_size = 16
+batch_size = 32
+# 每次异步精排的批次并发上限；1 表示串行
+max_concurrent = 2
 # 默认返回 Top-K 数量
 top_k = 10
 # 请求超时（秒）
