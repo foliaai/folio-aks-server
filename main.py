@@ -13,7 +13,8 @@
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 
-from contextlib import asynccontextmanager
+import os
+from contextlib import asynccontextmanager, nullcontext
 from typing import AsyncGenerator
 
 from fastapi import FastAPI
@@ -24,9 +25,10 @@ from src.utils.log_config import setup_logging_from_env
 
 setup_logging_from_env()
 
-import os
-
 from api.routers import chat_router, knowledge_router, team_router
+from api.routers.chat.ws import get_chat_service
+from api.routers.knowledge_v1 import router as internal_router
+from src.service.knowledge.mcp_server import internal_mcp, server
 from src.db.kafka.connection.factory import close_kafka_manager
 from src.db.mongodb.mongodb_manager import get_mongodb_manager
 from src.db.mysql.connection.factory import get_mysql_manager
@@ -34,31 +36,13 @@ from src.db.milvus import get_milvus_manager
 from src.db.redis.connection.factory import RedisManagerFactory
 
 
+KNOWLEDGE_MCP_ENABLED = os.getenv("KNOWLEDGE_MCP_ENABLED", "").lower() in {"true", "1"}
+
+
 def _get_allowed_origins() -> list[str]:
     """读取允许跨域访问的前端来源地址"""
     from src.utils.env_manager import get_env_manager
     return get_env_manager().get_cors_allowed_origins()
-
-
-def _init_milvus() -> None:
-    """初始化 Milvus 连接并确保所有集合存在"""
-    os.environ.setdefault("MILVUS_AUTO_CREATE_COLLECTION", "true")
-    from src.db.milvus.repositories import (
-        ChunkRepository, SectionRepository,
-        EnhancedChunkRepository,
-        FileSummaryRepository, SectionSummaryRepository, AtomicQARepository,
-        SPORepository, TagRepository,
-    )
-    for cls in [
-        ChunkRepository, SectionRepository,
-        EnhancedChunkRepository,
-        FileSummaryRepository, SectionSummaryRepository, AtomicQARepository,
-        SPORepository, TagRepository,
-    ]:
-        try:
-            cls()
-        except Exception as e:
-            logger.warning(f"Milvus 集合初始化跳过 {cls.__name__}: {e}")
 
 
 @asynccontextmanager
@@ -74,18 +58,29 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     mongo_manager = await get_mongodb_manager()
     logger.info("MongoDB 初始化完成（Beanie ODM + 索引）")
 
-    _init_milvus()
-    logger.info("Milvus 初始化完成（连接 + 集合自动创建）")
+    os.environ.setdefault("MILVUS_AUTO_CREATE_COLLECTION", "true")
+    chat_service = None
+    try:
+        chat_service = get_chat_service()
+        await chat_service.retrieve_service.prewarm()
+    except Exception as exc:
+        logger.warning(f"检索预热未完成，首次使用时重试: {exc}")
 
-    yield
-
-    logger.info("应用关闭中，释放资源...")
-    get_mysql_manager().close()
-    await mongo_manager.disconnect()
-    get_milvus_manager().disconnect()
-    await close_kafka_manager()
-    await RedisManagerFactory.close_all()
-    logger.info("所有资源已释放")
+    try:
+        async with (
+            server.session_manager.run() if KNOWLEDGE_MCP_ENABLED else nullcontext(),
+        ):
+            yield
+    finally:
+        logger.info("应用关闭中，释放资源...")
+        if chat_service is not None:
+            chat_service.release_retrieval()
+        get_mysql_manager().close()
+        await mongo_manager.disconnect()
+        get_milvus_manager().disconnect()
+        await close_kafka_manager()
+        await RedisManagerFactory.close_all()
+        logger.info("所有资源已释放")
 
 
 app = FastAPI(
@@ -106,6 +101,9 @@ app.add_middleware(
 app.include_router(knowledge_router)
 app.include_router(chat_router)
 app.include_router(team_router)
+if KNOWLEDGE_MCP_ENABLED:
+    app.include_router(internal_router)
+    app.mount("/internal/knowledge", internal_mcp)
 
 
 if __name__ == "__main__":
