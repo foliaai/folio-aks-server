@@ -101,6 +101,31 @@ class ChatMessageRepository(BaseRepository[ChatMessage]):
             logger.error(f"拉取会话最近历史失败: {e}", exc_info=True)
             return []
 
+    async def list_alias_metadata_by_session(
+        self,
+        session_id: str,
+        *,
+        limit: int = 100000,
+    ) -> List[dict]:
+        """只投影 assistant 消息的 alias metadata（供重建 session 级 alias map）。
+
+        目录轻量路径不需要把完整正文、工具输出和 citations 全部从 Mongo 拉到
+        应用内存；这里用 BSON projection 只取三类 ``*_alias_additions``。
+        """
+        try:
+            cursor = self.model.get_motor_collection().find(
+                {"session_id": session_id, "deleted": 0, "role": "assistant"},
+                {
+                    "metadata.alias_additions": 1,
+                    "metadata.section_alias_additions": 1,
+                    "metadata.document_alias_additions": 1,
+                },
+            ).sort("create_time", 1).limit(limit)
+            return await cursor.to_list(length=limit)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"拉取会话 alias metadata 失败: {e}", exc_info=True)
+            return []
+
     # ==================== 计数 ====================
 
     async def count_by_session(self, session_id: str) -> int:

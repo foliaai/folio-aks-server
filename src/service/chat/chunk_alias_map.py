@@ -403,9 +403,15 @@ def rebuild_alias_map_from_history(history: Sequence[Any]) -> NavAliasMap:
     """
     am = NavAliasMap()
     for msg in history:
-        if getattr(msg, "role", None) != "assistant":
-            continue
-        metadata = getattr(msg, "metadata", None) or {}
+        if isinstance(msg, dict):
+            # Mongo projection 只含 metadata 的轻量行；调用方已按 role=assistant 过滤。
+            if msg.get("role", "assistant") != "assistant":
+                continue
+            metadata = msg.get("metadata") or {}
+        else:
+            if getattr(msg, "role", None) != "assistant":
+                continue
+            metadata = getattr(msg, "metadata", None) or {}
 
         # chunk
         additions = metadata.get(METADATA_ALIAS_ADDITIONS_KEY) or {}

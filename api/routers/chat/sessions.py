@@ -131,6 +131,8 @@ def _to_message_item(m: ChatMessage) -> ChatMessageItem:
                 retrieval_chunks=tc.retrieval_chunks,
                 retrieval_params=tc.retrieval_params,
                 recall_stats=tc.recall_stats,
+                retrieval_timing=tc.retrieval_timing,
+                skipped=tc.skipped,
                 time_ms=tc.time_ms,
                 execution_model=tc.execution_model,
             )
@@ -150,6 +152,7 @@ def _to_message_item(m: ChatMessage) -> ChatMessageItem:
                 file_id=c.file_id,
                 file_name=c.file_name,
                 preview=c.preview,
+                source_type=c.source_type,
                 # Phase B：alias（cN 引用号），前端历史回放需靠它定位 chip
                 alias=c.alias,
             )

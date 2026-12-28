@@ -12,10 +12,10 @@
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 from loguru import logger
-from sqlalchemy import and_, or_
+from sqlalchemy import Select, and_, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -227,7 +227,9 @@ class KnowledgeBaseRepository(BaseRepository[KnowledgeBase]):
         self,
         session: Session,
         user_id: str,
-        team_ids: Optional[List[str]] = None,
+        team_ids: Optional[List[str] | Select] = None,
+        *,
+        knowledge_base_ids: Optional[Sequence[str]] = None,
     ) -> List[KnowledgeBase]:
         """三路 union：自己的 private + 所在 team 的 + 全部 public
 
@@ -241,22 +243,17 @@ class KnowledgeBaseRepository(BaseRepository[KnowledgeBase]):
                 ),
                 self.model.visibility == "public",
             ]
-            if team_ids:
+            if team_ids is not None:
                 conditions.append(
                     and_(
                         self.model.visibility == "team",
                         self.model.team_id.in_(team_ids),
                     )
                 )
-            return (
-                session.query(self.model)
-                .filter(
-                    or_(*conditions),
-                    self.model.deleted == 0,
-                )
-                .order_by(self.model.create_time.desc())
-                .all()
-            )
+            query = session.query(self.model).filter(or_(*conditions), self.model.deleted == 0)
+            if knowledge_base_ids is not None:
+                query = query.filter(self.model.knowledge_base_id.in_(knowledge_base_ids))
+            return query.order_by(self.model.create_time.desc()).all()
         except SQLAlchemyError as e:
             logger.error(f"查询可访问知识库列表失败: {e}")
             return []
