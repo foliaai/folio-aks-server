@@ -11,10 +11,10 @@ import os
 from loguru import logger
 
 from pymilvus import Collection, FieldSchema, CollectionSchema, DataType, utility
-from pymilvus.exceptions import MilvusException
 
 from src.db.milvus import get_milvus_manager, BaseMilvusManager
 from src.db.milvus.models.base_schema import BaseSchema, FieldType
+from src.utils.retrieval_trace import timed_call
 
 
 class BaseRepository(ABC):
@@ -570,7 +570,8 @@ class BaseRepository(ABC):
             if consistency_level is not None:
                 kwargs["consistency_level"] = consistency_level
             
-            results = self._collection.search(
+            results = timed_call(
+                "milvus_rpc", self._collection.search,
                 data=vectors,
                 anns_field=vector_field,
                 param=search_params,
@@ -580,7 +581,7 @@ class BaseRepository(ABC):
                 **kwargs
             )
             
-            return self._format_search_results(results, output_fields)
+            return timed_call("format", self._format_search_results, results, output_fields)
         
         except Exception as e:
             self.logger.error(f"向量搜索失败: {e}", exc_info=True)
@@ -621,7 +622,8 @@ class BaseRepository(ABC):
             if consistency_level is not None:
                 kwargs["consistency_level"] = consistency_level
 
-            results = self._collection.search(
+            results = timed_call(
+                "milvus_rpc", self._collection.search,
                 data=sparse_vectors,
                 anns_field=sparse_field,
                 param=search_params,
@@ -631,7 +633,7 @@ class BaseRepository(ABC):
                 **kwargs,
             )
 
-            return self._format_search_results(results, output_fields)
+            return timed_call("format", self._format_search_results, results, output_fields)
 
         except Exception as e:
             self.logger.error(f"稀疏向量搜索失败: {e}", exc_info=True)

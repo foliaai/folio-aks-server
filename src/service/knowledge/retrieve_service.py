@@ -47,6 +47,7 @@ from src.retrieve.pipeline.types import (
 from src.retrieve.types.enums import SearchMode
 from src.retrieve.types.query import MetadataFilter
 from src.retrieve.types.result import ChunkItem, RetrieveResult
+from src.utils.retrieval_trace import trace_pipeline
 
 
 # qa_dense top1 ≥ 此阈值且 answer 非空 → 置顶 QA + 依据 chunk（不短路、不进精排）
@@ -128,6 +129,7 @@ class RetrieveService:
 
     # ==================== 完整 Pipeline ====================
 
+    @trace_pipeline
     async def retrieve(
         self,
         request: RetrieveRequest,

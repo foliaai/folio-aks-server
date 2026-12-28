@@ -12,7 +12,6 @@
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 from abc import abstractmethod
-import asyncio
 import time
 from typing import Any, Dict, List, Optional
 
@@ -23,6 +22,7 @@ from src.db.milvus.repositories.base_repository import BaseRepository as MilvusB
 from src.retrieve.capabilities.base import BaseCapability
 from src.retrieve.types.query import SemanticQuery
 from src.retrieve.types.result import RetrieveResult
+from src.utils.retrieval_trace import run_search
 
 
 class BaseVectorSearch(BaseCapability):
@@ -86,7 +86,7 @@ class BaseVectorSearch(BaseCapability):
             query.consistency_level.value if query.consistency_level else None
         )
 
-        raw_results = await asyncio.to_thread(
+        raw_results = await run_search(
             self._repository.search,
             vectors=[query_vector],
             vector_field="vector",

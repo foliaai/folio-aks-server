@@ -13,8 +13,10 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
+from src.service.knowledge.dependency_probe import dependency_probe
 from src.service.knowledge.grants import Access, file_coverage
 from src.service.knowledge.operations import CATALOG, execute
+from src.utils.retrieval_trace import observe, stage
 
 
 def _object(fields, required=()):
@@ -67,6 +69,17 @@ async def list_tools(ctx, params):
 
 
 async def call_tool(ctx, params):
+    meta = params.meta or {}
+    name = params.name if params.name in definitions else "unknown"
+    with observe(name, meta.get("folio.ai/turn_id"), meta.get("folio.ai/call_id")) as event:
+        event["sample"] = dependency_probe.request()
+        result = await _call_tool(ctx, params)
+        data = result.structured_content
+        event["status"] = data["error"]["code"] if result.is_error else data["status"]
+        return result
+
+
+async def _call_tool(ctx, params):
     started = time.monotonic()
     meta = params.meta or {}
     turn, call = meta.get("folio.ai/turn_id"), meta.get("folio.ai/call_id")
@@ -77,14 +90,18 @@ async def call_tool(ctx, params):
     try:
         if not turn or not call or params.name not in definitions or not _validators[params.name].is_valid(args):
             raise ValueError
-        access = await Access.from_token(ctx.request.headers.get("X-Folio-Knowledge-Grant", ""), turn, consume=True)
+        with stage("redis_pre"):
+            access = await Access.from_token(ctx.request.headers.get("X-Folio-Knowledge-Grant", ""), turn, consume=True)
         pos = args.pop("target_pos", None)
         metadata = params.name in CATALOG
         async with asyncio.timeout(access.expires - time.time()):
-            scope = await access.resolve(metadata=metadata, pos=pos)
-            payload = await execute(params.name, args, scope, access.user)
-            if await access.check(metadata=metadata, pos=pos) != scope:
-                raise PermissionError
+            with stage("scope_pre"):
+                scope = await access.resolve(metadata=metadata, pos=pos)
+            with stage("operation"):
+                payload = await execute(params.name, args, scope, access.user)
+            with stage("recheck"):
+                if await access.check(metadata=metadata, pos=pos) != scope:
+                    raise PermissionError
         if pos is not None:
             coverage = [pos]
         elif "file" in args or "chunks" in args:

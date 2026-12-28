@@ -15,6 +15,7 @@ from src.service.chat.tools.helpers import extract_match_snippet
 from src.service.chat.tools.kit import KnowledgeNavToolKit
 from src.service.knowledge.catalog_service import KnowledgeCatalogService
 from src.service.knowledge.inline_scope import InlineScope
+from src.utils.retrieval_trace import stage
 
 CATALOG = {"list_documents", "get_document_info", "get_knowledge_base_overview"}
 catalog = KnowledgeCatalogService()
@@ -83,9 +84,11 @@ async def _catalog(name, args, kwargs):
 
 async def _read(args, scope, user):
     ids = [c["chunk_id"] for c in args["chunks"]]
-    rows = await asyncio.to_thread(_source_rows, scope, user, ids)
+    with stage("source_lookup"):
+        rows = await asyncio.to_thread(_source_rows, scope, user, ids)
     sources = [_match(rows, loc) for loc in args["chunks"]]
-    texts = await read_texts(ids)
+    with stage("read_texts"):
+        texts = await read_texts(ids)
     start = args.get("offset_chars", 0)
     if start and len(ids) != 1:
         raise ValueError
@@ -117,16 +120,20 @@ async def _find(name, args, scope, user, kwargs):
             raise ValueError
         if file:
             kit.knowledge_base_ids = [file["knowledge_base_id"]]
-        filters = await asyncio.to_thread(grep_chunks._build_filters, kit,
-                                         document_id=file["document_id"] if file else None, chunk_type=chunk_type)
+        with stage("filter"):
+            filters = await asyncio.to_thread(grep_chunks._build_filters, kit,
+                                             document_id=file["document_id"] if file else None, chunk_type=chunk_type)
         mode = args.get("mode", "literal")
-        items = await grep_chunks._run_lexical_search(
-            resolved_mode=mode, query=args["query"], filters=filters, top_k=top_k)
+        with stage("lexical"):
+            items = await grep_chunks._run_lexical_search(
+                resolved_mode=mode, query=args["query"], filters=filters, top_k=top_k)
     else:
-        req = await asyncio.to_thread(search_request, kit, args["query_text"], top_k, chunk_type)
+        with stage("filter"):
+            req = await asyncio.to_thread(search_request, kit, args["query_text"], top_k, chunk_type)
         response = await get_chat_service().retrieve_service.retrieve(req)
         items = list(response.pinned_evidence or []) + list(response.items or [])
-    rows = await asyncio.to_thread(_source_rows, scope, user, [item.chunk_id for item in items])
+    with stage("source_lookup"):
+        rows = await asyncio.to_thread(_source_rows, scope, user, [item.chunk_id for item in items])
     hits, sources = [], []
     for item in items:
         locator = {key: getattr(item, key) for key in ("chunk_id", "knowledge_base_id", "document_id")

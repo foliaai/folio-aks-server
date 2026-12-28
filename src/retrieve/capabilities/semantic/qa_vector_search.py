@@ -37,6 +37,7 @@ from src.db.milvus.repositories.extract.atomic_qa_repository import AtomicQARepo
 from src.retrieve.capabilities.base import CapabilityDescriptor
 from src.retrieve.capabilities.semantic.base_vector_search import BaseVectorSearch
 from src.retrieve.types.result import QAItem, RetrieveResult
+from src.utils.retrieval_trace import stage
 
 
 class QAVectorSearch(BaseVectorSearch):
@@ -82,7 +83,8 @@ class QAVectorSearch(BaseVectorSearch):
             return
         try:
             from src.db.mongodb.repositories import section_data_repository
-            qa_map = await section_data_repository.get_atomic_qa_by_qa_ids(qa_ids)
+            with stage("mongo_qa"):
+                qa_map = await section_data_repository.get_atomic_qa_by_qa_ids(qa_ids)
         except Exception as e:
             logger.warning(
                 f"QAVectorSearch: Mongo 下钻失败，保留 Milvus 命中（缺正文）: "

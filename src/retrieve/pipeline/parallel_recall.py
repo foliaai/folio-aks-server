@@ -37,6 +37,7 @@ from src.retrieve.types.result import (
     SectionItem,
     SummaryItem,
 )
+from src.utils.retrieval_trace import record_init_failure, route_span
 
 
 # ==================== 路由分类（公开常量） ====================
@@ -220,6 +221,7 @@ class ParallelRecallExecutor:
         for route_name, capability, initialization_ms in initialized:
             initialization_times[route_name] = initialization_ms
             if isinstance(capability, Exception):
+                record_init_failure(route_name, initialization_ms)
                 logger.error(f"路由 {route_name} 初始化失败: {capability}")
                 continue
             capabilities[route_name] = capability
@@ -321,9 +323,14 @@ class ParallelRecallExecutor:
             finally:
                 embedding_wait_ms = (time.perf_counter() - embed_start) * 1000
 
-        result: RetrieveResult = await capability.execute(query=query_obj)
+        with route_span(route_cfg.route, route_cfg.top_k, initialization_time_ms) as row:
+            row["embedding_wait_ms"] = round(embedding_wait_ms, 3)
+            result: RetrieveResult = await capability.execute(query=query_obj)
+            row["embedding_ms"] = round(result.embedding_time_ms + embedding_wait_ms, 3)
+            row["hits"] = result.total_count
 
         elapsed_ms = (time.perf_counter() - start) * 1000
+        row["route_ms"] = round(elapsed_ms, 3)
         chunk_items = normalize_to_chunk_items(result, route_cfg.route)
 
         return RecallResult(

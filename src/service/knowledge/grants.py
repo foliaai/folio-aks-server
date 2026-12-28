@@ -16,6 +16,7 @@ from src.db.mysql.connection.factory import get_mysql_manager
 from src.db.redis.connection.factory import get_redis_manager
 from src.service.knowledge.inline_scope import InlineScope, build_scope, load_targets
 from src.service.knowledge.kb_access import readable_kbs, resolve_kb_scope
+from src.utils.retrieval_trace import stage
 
 Id = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 
@@ -142,13 +143,15 @@ class Access:
         deadline = min(body.budget.deadline_at.timestamp(), expires)
         if not 0 < deadline - time.time() <= 121:
             raise PermissionError
-        scope = await asyncio.to_thread(resolve_scope, user, body, None, None, metadata=True)
+        with stage("scope_bind"):
+            scope = await asyncio.to_thread(resolve_scope, user, body, None, None, metadata=True)
         root = _key("root", json.dumps([user, body.session_id, body.turn_id]))
         redis = await get_redis_manager()
         value = {"user": user, "body": body.model_dump(mode="json"), "upper": scope.kb_ids,
                  "root": root, "expires": deadline}
-        await redis.execute("SET", root, json.dumps(value), nx=True, ex=180)
-        access = await cls.load(root)
+        with stage("redis_bind"):
+            await redis.execute("SET", root, json.dumps(value), nx=True, ex=180)
+            access = await cls.load(root)
         if access.user != user or access.body != body or access.expires > expires:
             raise PermissionError
         return access
@@ -223,9 +226,13 @@ class Access:
             raise
 
     async def check(self, *, metadata: bool, pos: int | None = None, consume: bool = False):
-        if await self.load(self.root, key=self.grant_key, consume=consume) != self:
-            raise PermissionError
-        return await self.resolve(metadata=metadata, pos=pos)
+        with stage("redis_recheck"):
+            if await self.load(self.root, key=self.grant_key, consume=consume) != self:
+                raise PermissionError
+        with stage("scope_recheck"):
+            return await self.resolve(metadata=metadata, pos=pos)
+
+
 @dataclass
 class Delegation:
     access: Access

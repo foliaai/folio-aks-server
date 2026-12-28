@@ -28,6 +28,7 @@ setup_logging_from_env()
 from api.routers import chat_router, knowledge_router, team_router
 from api.routers.chat.ws import get_chat_service
 from api.routers.knowledge_v1 import router as internal_router
+from src.service.knowledge.dependency_probe import checks, dependency_probe
 from src.service.knowledge.mcp_server import internal_mcp, server
 from src.db.kafka.connection.factory import close_kafka_manager
 from src.db.mongodb.mongodb_manager import get_mongodb_manager
@@ -69,6 +70,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         async with (
             server.session_manager.run() if KNOWLEDGE_MCP_ENABLED else nullcontext(),
+            dependency_probe.enabled(checks(mongo_manager)) if KNOWLEDGE_MCP_ENABLED else nullcontext(),
         ):
             yield
     finally:

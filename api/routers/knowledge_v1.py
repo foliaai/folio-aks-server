@@ -12,10 +12,12 @@ from pydantic import Field
 from api.routers.chat.turns import _get_service
 from api.schemas.chat.turn import TurnRunRequest
 from src.service.knowledge.catalog_answer import _catalog_citations, _file_citation
+from src.service.knowledge.dependency_probe import dependency_probe
 from src.service.knowledge.grants import Access, Delegation, GrantRequest, delegation, file_coverage, resolve_scope
 from src.service.knowledge.inline_scope import render_task_references
 from src.service.knowledge.mcp_server import require_service
 from src.service.knowledge.operations import _match, _source_rows
+from src.utils.retrieval_trace import observe, stage
 
 
 def agent_only(request: Request):
@@ -43,11 +45,16 @@ async def _bind(body, user):
 
 @router.post("/grants")
 async def grants(body: GrantRequest, user=Depends(get_current_user)):
-    access = await _bind(body, user)
-    grant = await access.issue()
-    return JSONResponse({"v": 1, "grant": grant,
-                         "expires_at": datetime.fromtimestamp(access.expires, timezone.utc).isoformat()},
-                        status_code=201, headers={"Cache-Control": "no-store"})
+    with observe("grant", body.turn_id) as event:
+        event["sample"] = dependency_probe.request()
+        access = await _bind(body, user)
+        with stage("redis_issue"):
+            grant = await access.issue()
+        return JSONResponse({"v": 1, "grant": grant,
+                             "expires_at": datetime.fromtimestamp(access.expires, timezone.utc).isoformat()},
+                            status_code=201, headers={"Cache-Control": "no-store"})
+
+
 def _frame(name, data):
     return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 

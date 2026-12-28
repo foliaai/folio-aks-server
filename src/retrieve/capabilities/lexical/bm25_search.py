@@ -19,7 +19,6 @@
     2026/03/04 - 将编码器从 pymilvus BM25EmbeddingFunction 替换为 SparseEmbeddingClient（BGE-M3）
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
-import asyncio
 import time
 from typing import Any, Dict, List, Optional
 
@@ -31,6 +30,7 @@ from src.db.milvus.repositories.base.chunk_repository import ChunkRepository
 from src.retrieve.capabilities.base import BaseCapability, CapabilityDescriptor
 from src.retrieve.types.query import LexicalQuery
 from src.retrieve.types.result import ChunkItem, RetrieveResult
+from src.utils.retrieval_trace import run_search
 
 
 class BM25Search(BaseCapability):
@@ -67,7 +67,7 @@ class BM25Search(BaseCapability):
 
         filter_expr = query.filters.to_milvus_filter_expr() if query.filters else None
 
-        raw_results = await asyncio.to_thread(
+        raw_results = await run_search(
             self._repository.search_sparse,
             sparse_vectors=[query_sparse_vector],
             sparse_field="sparse_vector",
