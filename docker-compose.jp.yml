@@ -9,11 +9,10 @@ services:
       - "8000:8000"
     env_file:
       - .env.jp
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     volumes:
       - ./config:/app/config:ro
     networks:
+      - folio-backend-jp
       - aks-jp-network
 
   aks-workers:
@@ -22,8 +21,11 @@ services:
     restart: unless-stopped
     env_file:
       - .env.jp
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    # Only the API accepts internal knowledge requests.
+    environment:
+      KNOWLEDGE_MCP_ENABLED: "false"
+      KNOWLEDGE_AGENT_AKS_TOKEN: ""
+      KNOWLEDGE_SKILL_AKS_TOKEN: ""
     volumes:
       - ./config:/app/config:ro
     command: ["uv", "run", "python", "scripts/start_all_workers.py"]
@@ -31,5 +33,7 @@ services:
       - aks-jp-network
 
 networks:
+  folio-backend-jp:
+    external: true
   aks-jp-network:
     driver: bridge

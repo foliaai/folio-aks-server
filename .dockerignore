@@ -9,6 +9,7 @@ data/
 .DS_Store
 *.log
 .env
+.env.dev
 .env.local
 .env.production
 .env.jp

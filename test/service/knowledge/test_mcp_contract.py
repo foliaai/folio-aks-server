@@ -10,11 +10,12 @@ from unittest.mock import AsyncMock, patch
 
 import test_catalog_service as catalog
 import httpx2
+from fastapi import HTTPException
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy import event
 from src.service.knowledge.grants import Access, GrantRequest, _key, _root_hints, resolve_scope
-from src.service.knowledge.mcp_server import call_tool, definitions, internal_mcp, server
+from src.service.knowledge.mcp_server import call_tool, definitions, internal_mcp, require_service, server
 from src.service.knowledge.operations import execute
 
 
@@ -22,6 +23,18 @@ class ContractTest(unittest.TestCase):
     setUp = catalog.KnowledgeCatalogServiceTest.setUp
     seed = catalog.KnowledgeCatalogServiceTest.seed
     seed_file = catalog.KnowledgeCatalogServiceTest.seed_file
+
+    def test_internal_routes_require_distinct_workload_tokens(self):
+        with patch.dict(os.environ, KNOWLEDGE_AGENT_AKS_TOKEN="agent", KNOWLEDGE_SKILL_AKS_TOKEN="skill"):
+            for role, valid, other in (("AGENT_AKS", "agent", "skill"), ("SKILL_AKS", "skill", "agent")):
+                require_service({"X-Folio-Workload": valid}, role)
+                for invalid in ("", other):
+                    with self.assertRaises(HTTPException) as caught:
+                        require_service({"X-Folio-Workload": invalid}, role)
+                    self.assertEqual(caught.exception.status_code, 403)
+                del os.environ[f"KNOWLEDGE_{role}_TOKEN"]
+                with self.assertRaises(HTTPException):
+                    require_service({"X-Folio-Workload": valid}, role)
 
     def scope(self, file_id="f-copy"):
         body = GrantRequest(
