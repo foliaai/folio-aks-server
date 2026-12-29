@@ -47,7 +47,7 @@ async def test_grep_chunks_literal_with_alias() -> bool:
         ),
     ]
 
-    with patch(
+    with _readable_scope(), patch(
         "src.service.chat.tools.handlers.grep_chunks._run_lexical_search",
         new=AsyncMock(return_value=fake_items),
     ), patch(
@@ -91,7 +91,7 @@ async def test_grep_chunks_document_id_filter() -> bool:
         captured.update(kwargs)
         return []
 
-    with patch.object(mod, "_run_lexical_search", side_effect=_fake_run), patch.object(
+    with _readable_scope(), patch.object(mod, "_run_lexical_search", side_effect=_fake_run), patch.object(
         mod,
         "_enrich_chunk_items",
         new=AsyncMock(),
@@ -130,7 +130,7 @@ async def test_grep_chunks_boolean_mode() -> bool:
         captured.update(kwargs)
         return []
 
-    with patch.object(mod, "_run_lexical_search", side_effect=_fake_run), patch.object(
+    with _readable_scope(), patch.object(mod, "_run_lexical_search", side_effect=_fake_run), patch.object(
         mod,
         "_enrich_chunk_items",
         new=AsyncMock(),
@@ -180,6 +180,17 @@ async def main() -> int:
         print(f"    {'✅' if ok else '❌'} {name}")
     print("=" * 70)
     return 0 if passed == len(results) else 1
+
+
+def _readable_scope():
+    from contextlib import ExitStack
+    from src.retrieve.types.query import MetadataFilter
+
+    stack = ExitStack()
+    stack.enter_context(patch("src.service.knowledge.kb_access.build_kb_scoped_filter",
+                              return_value=MetadataFilter(knowledge_base_ids=["kb_1"])))
+    stack.enter_context(patch("src.service.knowledge.tombstone.exclude_deleted", side_effect=lambda f: f))
+    return stack
 
 
 if __name__ == "__main__":

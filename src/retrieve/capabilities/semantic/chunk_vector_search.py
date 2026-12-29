@@ -18,7 +18,7 @@ from src.db.milvus import BaseMilvusManager
 from src.db.milvus.repositories.base.chunk_repository import ChunkRepository
 from src.retrieve.capabilities.base import CapabilityDescriptor
 from src.retrieve.capabilities.semantic.base_vector_search import BaseVectorSearch
-from src.retrieve.types.result import ChunkItem, RetrieveResult
+from src.retrieve.types.result import ChunkItem
 
 
 class ChunkVectorSearch(BaseVectorSearch):
@@ -35,8 +35,11 @@ class ChunkVectorSearch(BaseVectorSearch):
         self,
         embedding_client: Optional[EmbeddingClient] = None,
         milvus_manager: Optional[BaseMilvusManager] = None,
+        *,
+        repository: Optional[ChunkRepository] = None,
     ) -> None:
-        repository = ChunkRepository(manager=milvus_manager)
+        if repository is None:
+            repository = ChunkRepository(manager=milvus_manager)
         super().__init__(repository=repository, embedding_client=embedding_client)
 
     def _build_result_items(self, hits: List[Dict[str, Any]]) -> List[ChunkItem]:

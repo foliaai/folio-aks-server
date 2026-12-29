@@ -237,6 +237,9 @@ class ModelContextCatalog:
     ) -> Tuple[Optional[int], Optional[int]]:
         """尽力从 litellm 模型信息拿 max_input / max_output；失败返回 (None, None)。"""
         try:
+            from src.client.llm.client import _ensure_litellm_initialized
+
+            _ensure_litellm_initialized()
             import litellm
 
             # litellm.get_model_info 对 proxy alias 通常失败，这里仅作次优兜底

@@ -23,6 +23,8 @@ from src.retrieve.types.result import ChunkItem
 
 # ==================== 路由配置 ====================
 
+DEFAULT_RECALL_ROUTES = ("chunk_dense", "enhanced_chunk_dense", "bm25_sparse", "qa_dense")
+
 
 class RouteConfig(BaseModel):
     """单条召回路由配置"""
@@ -74,12 +76,25 @@ class RoutePlan(BaseModel):
 # ==================== Pipeline 中间产物 ====================
 
 
+class EmbeddingCacheStats(BaseModel):
+    """请求级稠密向量缓存统计"""
+    model_requests: int = Field(default=0, description="实际发起的 Embedding 模型请求数")
+    unique_texts: int = Field(default=0, description="按模型/维度/有效查询文本去重后的文本数")
+    cache_hits: int = Field(default=0, description="复用已有模型请求或结果的等待次数")
+    total_wait_ms: float = Field(default=0.0, description="各路由等待共享向量的累计耗时")
+    max_wait_ms: float = Field(default=0.0, description="单次等待共享向量的最大耗时")
+    total_model_time_ms: float = Field(default=0.0, description="实际 Embedding 模型请求累计耗时")
+    max_model_time_ms: float = Field(default=0.0, description="单次 Embedding 模型请求最大耗时")
+
+
 class RecallResult(BaseModel):
     """单路召回的结果，携带来源路由信息"""
     route: str = Field(..., description="产生此结果的路由标识")
     items: List[ChunkItem] = Field(default_factory=list)
     total_count: int = 0
     execution_time_ms: float = 0.0
+    embedding_time_ms: float = 0.0
+    initialization_time_ms: float = 0.0
 
 
 class FusedCandidate(BaseModel):
@@ -121,6 +136,8 @@ class RouteRecallStat(BaseModel):
         ),
     )
     execution_time_ms: float = Field(default=0.0, description="该路执行耗时")
+    embedding_time_ms: float = Field(default=0.0, description="该路查询向量化耗时")
+    initialization_time_ms: float = Field(default=0.0, description="该路 capability/repository 首次初始化耗时")
     sample_chunk_ids: List[str] = Field(
         default_factory=list,
         description="该路召回的前 N 个 chunk_id（截断展示，便于人工核对）",
@@ -136,6 +153,10 @@ class RecallStats(BaseModel):
     高置信 QA 走「置顶」而不是短路：``qa_pinned=True`` 时 align/fusion/rerank 仍执行。
     """
     routes: List[RouteRecallStat] = Field(default_factory=list)
+    embedding_stats: Optional[EmbeddingCacheStats] = Field(
+        default=None,
+        description="请求级稠密向量缓存统计（按模型/维度/有效查询文本去重）",
+    )
     fused_count: int = Field(default=0, description="Phase 4 融合去重后候选数")
     fused_chunk_ids: List[str] = Field(
         default_factory=list, description="融合后候选 chunk_id（截断）",

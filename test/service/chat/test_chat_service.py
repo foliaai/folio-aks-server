@@ -10,10 +10,9 @@
 
     覆盖目标
     --------
-    1. **RAG 单轮成功路径**
-       - SESSION_READY / RETRIEVAL_STARTED / RETRIEVAL_DONE /
-         CONTENT_DELTA* / MESSAGE_DONE / TURN_DONE 事件顺序齐全；
-       - 检索结果作为 citations 持久化到 assistant；
+    1. **无固定初始检索的单轮成功路径**
+       - SESSION_READY / CONTENT_DELTA* / MESSAGE_DONE / TURN_DONE 事件顺序齐全；
+       - 固定初始检索已下线，不再发出 RETRIEVAL_STARTED / RETRIEVAL_DONE；
        - chat_message_repo.create 被调用 2 次（user + assistant）；
        - touch_session(delta=2)；非首轮不触发起标题。
 
@@ -32,9 +31,9 @@
     4. **session 不存在 → ERROR**
        - get_session 返回 None；只产出 1 个 ChatEvent(ERROR)；不写消息。
 
-    5. **检索失败 → ERROR 但继续 RAG**
-       - retrieve_service.retrieve 抛异常；产生 ERROR(phase=retrieve)；
-       - 主流程继续，RAG 单轮仍能完成。
+    5. **旧初始检索服务不再参与普通对话**
+       - 即使 legacy retrieve_service.retrieve 配置为抛异常，也不会被调用；
+       - 主流程无 ERROR，单轮仍能完成。
 
     6. **首轮异步起标题**
        - message_count=0 → 首轮；title_service.schedule_in_background 被调用 1 次；
@@ -52,18 +51,17 @@ import sys
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 project_root = Path(__file__).parent.parent.parent.parent
 sys.path.insert(0, str(project_root))
 
 from src.client.llm.types import (  # noqa: E402
     StreamChunk,
-    ThinkingContent,
     TokenUsage,
-    ToolCall,
     ToolCallDelta,
 )
+from src.retrieve.pipeline.types import RetrieveResponse  # noqa: E402
 from src.retrieve.types.result import ChunkItem  # noqa: E402
 from src.service.chat.chat_service import ChatService, ChatServiceConfig  # noqa: E402
 from src.service.chat.types import (  # noqa: E402
@@ -108,7 +106,9 @@ class _FakeSession:
     model_preset: str = "fast"
     model: Optional[str] = None
     agent_mode: bool = False
+    mode: str = "agent"
     thinking_level: Optional[str] = None
+    enable_multimodal: bool = False
     max_tool_rounds: int = 3
     system_prompt: Optional[str] = None
     message_count: int = 0
@@ -136,6 +136,22 @@ class _FakeSessionService:
 
     async def load_history(self, *, session_id: str, limit: int = 200, skip: int = 0):
         return list(self.load_history_returns)
+
+    async def load_full_history(self, *, session_id: str, limit: int = 100000):
+        return list(self.load_history_returns)
+
+    async def load_alias_metadata(self, *, session_id: str, limit: int = 100000):
+        return [
+            {"metadata": getattr(m, "metadata", {})}
+            for m in self.load_history_returns
+            if getattr(m, "role", None) == "assistant"
+        ]
+
+    def update_session_mode(self, *, session_id: str, user_id: str, mode: str, thinking_level=None, max_tool_rounds=None) -> bool:
+        return True
+
+    def update_session_settings(self, *, session_id: str, user_id: str, **updates) -> bool:
+        return True
 
     def touch_session(self, *, session_id: str, delta: int = 1) -> bool:
         self.touch_calls.append(delta)
@@ -181,16 +197,12 @@ class _FakeRetrieveService:
         self.raise_exc = raise_exc
         self.calls: List[Any] = []
 
-    async def retrieve(self, request):
+    async def retrieve(self, request, on_progress=None):
         self.calls.append(request)
         if self.raise_exc:
             raise self.raise_exc
 
-        class _Resp:
-            items = self.hits
-            total_count = len(self.hits)
-
-        return _Resp()
+        return RetrieveResponse(items=self.hits, total_count=len(self.hits))
 
 
 @dataclass
@@ -252,6 +264,13 @@ class _FakeChatMessageRepo:
     async def create(self, *, creator: str = "", **kwargs):
         msg_id = kwargs.get("_id") or kwargs.get("id")
         self.records[msg_id] = {"creator": creator, **kwargs}
+
+    async def list_alias_metadata_by_session(self, session_id: str, *, limit: int = 100000):
+        rows = []
+        for rec in self.records.values():
+            if rec.get("session_id") == session_id and rec.get("role") == "assistant":
+                rows.append({"metadata": rec.get("metadata") or {}})
+        return rows[:limit]
 
     async def get_by_id(self, doc_id, include_deleted: bool = False):
         rec = self.records.get(doc_id)
@@ -386,7 +405,7 @@ def _build_service(
 
 
 async def test_rag_single_turn_happy() -> bool:
-    _hr("Test 1 · RAG 单轮成功路径（agent_mode=False）")
+    _hr("Test 1 · 无固定初始检索的单轮成功路径")
 
     sess = _FakeSession(
         session_id="sess_1", user_id="u_1", agent_mode=False, message_count=2,
@@ -410,14 +429,18 @@ async def test_rag_single_turn_happy() -> bool:
 
     expected_subseq = [
         "session.ready",
-        "retrieval.started",
-        "retrieval.done",
         "content.delta",
         "message.done",
         "turn.done",
     ]
     if not all(t in types for t in expected_subseq):
         _fail(f"事件序列不完整：{types}")
+        return False
+    if "retrieval.started" in types or "retrieval.done" in types:
+        _fail(f"固定初始检索已下线，不应出现检索事件：{types}")
+        return False
+    if retrieve_svc.calls:
+        _fail("固定初始检索已下线，不应调用 retrieve_service")
         return False
     if types[0] != "session.ready" or types[-1] != "turn.done":
         _fail(f"首尾事件错：{types[0]} / {types[-1]}")
@@ -439,10 +462,10 @@ async def test_rag_single_turn_happy() -> bool:
     if msg_done.data.get("tool_calls_count") != 0:
         _fail("RAG 路径不应有 tool_calls")
         return False
-    if msg_done.data.get("citations_count") != 2:
-        _fail(f"citations_count 应为 2，实际 {msg_done.data.get('citations_count')}")
+    if msg_done.data.get("citations_count") != 0:
+        _fail(f"无初始检索时 citations_count 应为 0，实际 {msg_done.data.get('citations_count')}")
         return False
-    _ok("message.done 的 citations_count=2（含本轮 2 个种子 hits）")
+    _ok("message.done 的 citations_count=0（固定初始检索已下线）")
 
     # turn.done 数据
     turn_done = [ev for ev in events if ev.type == ChatEventType.TURN_DONE][0]
@@ -452,8 +475,8 @@ async def test_rag_single_turn_happy() -> bool:
     if turn_done.data.get("tool_calls_count") != 0:
         _fail("tool_calls_count 应为 0")
         return False
-    if turn_done.data.get("citations_count") != 2:
-        _fail(f"citations_count 应为 2：{turn_done.data}")
+    if turn_done.data.get("citations_count") != 0:
+        _fail(f"无初始检索时 citations_count 应为 0：{turn_done.data}")
         return False
     _ok(f"turn.done: rounds={turn_done.data['rounds']}, "
         f"citations={turn_done.data['citations_count']}, "
@@ -473,7 +496,7 @@ async def test_rag_single_turn_happy() -> bool:
     if sess_svc.touch_calls != [2]:
         _fail(f"touch_session 应调用一次 delta=2，实际 {sess_svc.touch_calls}")
         return False
-    _ok(f"touch_session(delta=2) 正确")
+    _ok("touch_session(delta=2) 正确")
 
     # 非首轮 → 不起标题
     if title_svc.schedule_count != 0:
@@ -511,18 +534,18 @@ async def test_agent_one_tool_round() -> bool:
     ]
 
     # Monkeypatch KnowledgeNavToolKit.call → 返回固定文本 + 注入 supplemented
-    import src.service.chat.chat_service as cs_mod
     from src.service.chat.tools import KnowledgeNavToolKit
 
     original_call = KnowledgeNavToolKit.call
 
-    async def fake_call(self, name, args=None):
+    async def fake_call(self, name, args=None, tool_call_id=""):
         if name == "context_window":
             extra = ChunkItem(
                 chunk_id="ck_ctx_a", score=0.65, document_id="doc_1",
                 text="补充片段 A",
             )
-            self._supplemented.append(extra)
+            self.supplemented.append(extra)
+            self._result_counts[tool_call_id] = 1  # 模拟真实 handler 的 note_result_count
             return f"found chunk: {extra.chunk_id}"
         return await original_call(self, name, args)
 
@@ -590,14 +613,13 @@ async def test_agent_one_tool_round() -> bool:
             f"tool_rounds={turn.data['tool_rounds']}, 期望 1/1",
         )
         return False
-    if turn.data["citations_count"] != 2:
+    if turn.data["citations_count"] != 1:
         _fail(
-            f"citations_count 应为 2（init + supplemented），实际"
+            f"citations_count 应为 1（仅工具补充；固定初始检索已下线），实际"
             f" {turn.data['citations_count']}",
         )
         return False
-    _ok(f"turn.done: rounds=2, tool_rounds=1, tool_calls=1, "
-        f"citations=2（init + 工具补充）")
+    _ok("turn.done: rounds=2, tool_rounds=1, tool_calls=1, citations=1（工具补充）")
 
     # 持久化：1 user + 2 assistant + 1 tool = 4
     roles_count: Dict[str, int] = {}
@@ -611,7 +633,7 @@ async def test_agent_one_tool_round() -> bool:
 
 
 # ============================================================
-# Test 3: Agent 工具循环 → 模型自主停止（不设轮数上限）
+# Test 3: Agent 工具循环 → 模型在预算内自主停止
 # ============================================================
 
 
@@ -636,7 +658,7 @@ async def test_agent_loop_until_no_tool_calls() -> bool:
 
     original_call = KnowledgeNavToolKit.call
 
-    async def fake_call(self, name, args=None):
+    async def fake_call(self, name, args=None, tool_call_id=""):
         if name == "context_window":
             return "tool ok"
         return await original_call(self, name, args)
@@ -663,17 +685,17 @@ async def test_agent_loop_until_no_tool_calls() -> bool:
         return False
     _ok("第二轮 MESSAGE_DONE.round=1（模型自主停止）✓")
 
-    # 第二轮流式调用仍带 tools_schema（不再有"强制 tools=None 的收尾轮"）
+    # 第二轮流式调用仍带 tools_schema（预算未触发时不插入强制收尾轮）
     if llm.calls[-1].get("tools") is None:
         _fail(f"第二轮 tools 不应为 None（不再强制收尾），实际：{llm.calls[-1].get('tools')}")
         return False
-    _ok("第二轮 astream(tools=schema) ✓（无强制收尾轮）")
+    _ok("第二轮 astream(tools=schema) ✓（预算未触发，无强制收尾轮）")
 
     turn = [ev for ev in events if ev.type == ChatEventType.TURN_DONE][0]
     if turn.data["rounds"] != 2:
         _fail(f"rounds 应为 2（首轮 tool + 第二轮纯文本），实际 {turn.data['rounds']}")
         return False
-    _ok(f"turn.done.rounds=2")
+    _ok("turn.done.rounds=2")
     return True
 
 
@@ -712,7 +734,7 @@ async def test_session_not_found() -> bool:
 
 
 async def test_retrieval_failure_resilient() -> bool:
-    _hr("Test 5 · 检索失败 → ERROR 但 RAG 单轮仍完成")
+    _hr("Test 5 · 旧初始检索服务不参与普通对话")
 
     sess = _FakeSession(
         session_id="sess_5", user_id="u_5", agent_mode=False, message_count=2,
@@ -726,20 +748,19 @@ async def test_retrieval_failure_resilient() -> bool:
     events = await _consume(service.chat_stream(req))
     types = _types_seq(events)
 
-    if "error" not in types:
-        _fail("缺 ERROR 事件")
+    if "error" in types:
+        _fail(f"旧初始检索服务不再参与，不应产生 ERROR：{types}")
         return False
-    err_ev = [ev for ev in events if ev.type == ChatEventType.ERROR][0]
-    if err_ev.data.get("phase") != "retrieve":
-        _fail(f"phase 应为 retrieve：{err_ev.data}")
+    if _retr.calls:
+        _fail("旧初始检索服务不应被调用")
         return False
     if "turn.done" not in types:
-        _fail("RAG 应继续到 turn.done")
+        _fail("单轮对话应继续到 turn.done")
         return False
     if "message.done" not in types:
-        _fail("RAG 应至少写出一条 message.done")
+        _fail("单轮对话应至少写出一条 message.done")
         return False
-    _ok("检索失败时仍能完成 RAG 主流程（含 error + message.done + turn.done）")
+    _ok("legacy retrieve_service 即使配置为失败也不会影响普通对话")
     return True
 
 

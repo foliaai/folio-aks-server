@@ -315,6 +315,16 @@ mention_inject_total_budget = 12000
 # 单轮 assistant 输出 token 上限；0 / 缺省表示由模型 / preset 决定
 max_completion_tokens = 0
 
+[chat.tool_loop]
+# 单轮内实际执行的工具调用总次数硬上限；0 表示不限制
+max_tool_calls = 12
+# 工具循环墙钟预算（毫秒，含其间的 LLM 等待）；0 表示不限制
+time_budget_ms = 60000
+
+[chat.multimodal]
+# read_image_chunks 会额外调用 VLM；仅当用户明确询问图片/图表/截图内容时暴露
+read_image_requires_visual_intent = true
+
 [chat.retrieval]
 # 服务端初始检索 top_k
 top_k = 8
@@ -412,7 +422,9 @@ max_retry_delay = 10.0
 # 默认 preset 名称
 default_preset = "local_rerank"
 # 单批次发往 Reranker 的文档数量
-batch_size = 16
+batch_size = 32
+# 每次异步精排的批次并发上限；1 表示串行
+max_concurrent = 2
 # 默认返回 Top-K 数量
 top_k = 10
 # 请求超时（秒）

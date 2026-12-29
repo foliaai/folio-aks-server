@@ -32,12 +32,14 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
 
 from loguru import logger
 
 from src.service.chat.chat_service import ChatService
 from src.service.chat.session_service import ChatSessionService
+from src.service.chat.retrieval_timing import build_retrieval_timing
 from src.service.chat.types import ChatEvent, ChatEventType, ChatRequest
 
 
@@ -97,6 +99,13 @@ def _schedule_session_cleanup(
     task.add_done_callback(_pending_cleanup_tasks.discard)
 
 
+def _error_payload(data: Dict[str, Any], trace_id: Optional[str]) -> Dict[str, Any]:
+    payload = dict(data)
+    if trace_id:
+        payload["trace_id"] = trace_id
+    return payload
+
+
 def _project_step_event(ev: ChatEvent) -> Tuple[str, Dict[str, Any]]:
     """步骤事件按白名单取字段；大字段（检索 chunks 等）一律丢弃"""
     data = ev.data or {}
@@ -121,6 +130,17 @@ def _project_step_event(ev: ChatEvent) -> Tuple[str, Dict[str, Any]]:
             "items_added": data.get("items_added"),
             "time_ms": data.get("time_ms"),
         }
+        params = data.get("retrieval_params")
+        if data.get("skipped"):
+            frame["skipped"] = True
+        timing = data.get("retrieval_timing")
+        if not isinstance(timing, dict):
+            timing = build_retrieval_timing(
+                params if isinstance(params, dict) else None,
+                data.get("recall_stats") if isinstance(data.get("recall_stats"), dict) else None,
+            )
+        if timing:
+            frame["retrieval_timing"] = timing
     else:  # retrieval.progress
         frame = {
             "stage": data.get("stage"),
@@ -132,12 +152,27 @@ def _project_step_event(ev: ChatEvent) -> Tuple[str, Dict[str, Any]]:
 class _TurnAggregate:
     """一轮对话的汇总：最终回答 / 引用 / 统计 / 用量"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, session_create_time_ms: float = 0.0, trace_id: str = "") -> None:
         self.answer: Optional[str] = None
+        self.answer_kind = ""
         self.citations: List[Dict[str, Any]] = []
         self.rounds = 0
         self.tool_calls = 0
         self.time_ms = 0.0
+        self.session_create_time_ms = float(session_create_time_ms or 0.0)
+        self.trace_id = trace_id
+        self.turn_stats: Dict[str, Any] = {}
+        self.search_calls = 0
+        self.search_tool_times: List[float] = []
+        self.retrieval_execution_times: List[float] = []
+        self.retrieval_embedding_ms_total = 0.0
+        self.retrieval_phase_totals: Dict[str, float] = {
+            "planning_ms": 0.0,
+            "recall_ms": 0.0,
+            "alignment_ms": 0.0,
+            "fusion_ms": 0.0,
+            "rerank_ms": 0.0,
+        }
         self.usage: Dict[str, int] = {
             "prompt_tokens": 0,
             "completion_tokens": 0,
@@ -154,28 +189,101 @@ class _TurnAggregate:
         self,
         text: str,
         citations: Optional[List[Dict[str, Any]]],
+        *,
+        answer_kind: str = "",
     ) -> None:
         """最后一轮（无工具调用）的正文即为最终回答"""
         self.answer = text
         self.citations = list(citations or [])
+        self.answer_kind = answer_kind
+
+    def add_tool_completed(self, data: Dict[str, Any]) -> None:
+        """累计 search_knowledge_base 的外层耗时与检索器内部分阶段耗时。"""
+        if data.get("name") != "search_knowledge_base" or data.get("skipped"):
+            return
+        self.search_calls += 1
+        tool_ms = data.get("time_ms")
+        if isinstance(tool_ms, (int, float)) and not isinstance(tool_ms, bool):
+            self.search_tool_times.append(float(tool_ms))
+        params = data.get("retrieval_params")
+        if not isinstance(params, dict):
+            return
+        execution_ms = params.get("execution_time_ms")
+        if isinstance(execution_ms, (int, float)) and not isinstance(execution_ms, bool):
+            self.retrieval_execution_times.append(float(execution_ms))
+        phase_timings = params.get("phase_timings")
+        if isinstance(phase_timings, dict):
+            for key in self.retrieval_phase_totals:
+                value = phase_timings.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    self.retrieval_phase_totals[key] += float(value)
+        recall_stats = data.get("recall_stats")
+        if isinstance(recall_stats, dict):
+            for route in recall_stats.get("routes") or []:
+                if not isinstance(route, dict):
+                    continue
+                embedding_ms = route.get("embedding_time_ms")
+                if isinstance(embedding_ms, (int, float)) and not isinstance(embedding_ms, bool):
+                    self.retrieval_embedding_ms_total += float(embedding_ms)
 
     def set_stats(self, data: Dict[str, Any]) -> None:
-        """取 turn.done 帧里的轮数 / 工具次数 / 耗时"""
+        """取 turn.done 帧里的轮数 / 工具次数 / 总耗时与各阶段耗时。"""
         self.rounds = int(data.get("rounds") or 0)
+        if data.get("model_usage"):
+            # Replace the per-message fallback, never add the same calls twice.
+            self.usage = {key: int(data["model_usage"].get(key) or 0) for key in self.usage}
         self.tool_calls = int(data.get("tool_calls_count") or 0)
         self.time_ms = float(data.get("total_time_ms") or 0.0)
+        for key in (
+            "scope_time_ms",
+            "retrieval_time_ms",
+            "llm_time_ms",
+            "llm_first_token_ms_total",
+            "llm_first_token_ms_max",
+            "tool_time_ms",
+            "citation_time_ms",
+            "persistence_time_ms",
+        ):
+            value = data.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                self.turn_stats[key] = float(value)
+        if data.get("llm_round_ms"):
+            self.turn_stats["llm_round_ms"] = data["llm_round_ms"]
+        if data.get("budget_stop_reason"):
+            self.turn_stats["budget_stop_reason"] = str(data["budget_stop_reason"])
 
     def as_result(self) -> Dict[str, Any]:
-        return {
+        stats: Dict[str, Any] = {
+            "rounds": self.rounds,
+            "tool_calls": self.tool_calls,
+            "time_ms": self.time_ms,
+            "session_create_time_ms": self.session_create_time_ms,
+        }
+        stats.update(self.turn_stats)
+        if self.search_calls:
+            stats["search_calls"] = self.search_calls
+        if self.search_tool_times:
+            stats["search_tool_time_ms_total"] = sum(self.search_tool_times)
+            stats["search_tool_time_ms_max"] = max(self.search_tool_times)
+        if self.retrieval_execution_times:
+            stats["retrieval_execution_ms_total"] = sum(self.retrieval_execution_times)
+            stats["retrieval_execution_ms_max"] = max(self.retrieval_execution_times)
+        for key, value in self.retrieval_phase_totals.items():
+            if value:
+                stats[f"retrieval_{key}_total"] = value
+        if self.retrieval_embedding_ms_total:
+            stats["retrieval_embedding_ms_total"] = self.retrieval_embedding_ms_total
+        if self.trace_id:
+            stats["trace_id"] = self.trace_id
+        result = {
             "answer": self.answer or "",
             "citations": self.citations,
-            "stats": {
-                "rounds": self.rounds,
-                "tool_calls": self.tool_calls,
-                "time_ms": self.time_ms,
-            },
+            "stats": stats,
             "usage": dict(self.usage),
         }
+        if self.answer_kind:
+            result["answer_kind"] = self.answer_kind
+        return result
 
 
 def _model_info(model: str) -> Tuple[bool, Optional[str]]:
@@ -243,6 +351,8 @@ class HeadlessTurnService:
         self,
         body: Any,
         user_id: str,
+        *,
+        trace_id: Optional[str] = None,
     ) -> AsyncIterator[Tuple[str, Dict[str, Any]]]:
         """执行一轮对话，逐项产出 (event_name, data_dict)
 
@@ -261,6 +371,7 @@ class HeadlessTurnService:
         try:
             # ---- 1) 建会话：失败即收尾，后面不再有 result ----
             model, thinking_level = await self._resolve_model(body)
+            create_t0 = time.perf_counter()
             try:
                 session = self._sessions.create_session(
                     user_id=user_id,
@@ -270,18 +381,26 @@ class HeadlessTurnService:
                     folder_id=body.folder_id,
                     model=model,
                     thinking_level=thinking_level,
+                    # 读图由独立 VLM 执行，不依赖主对话模型本身多模态。
+                    # 这里只表示“允许该能力”；真正的成本闸门在 ChatService：
+                    # 用户问题明确涉及图片/图表/截图时才暴露 read_image_chunks。
+                    enable_multimodal=True,
                 )
             except Exception as e:  # noqa: BLE001
                 logger.error(f"一次性对话轮建会话失败: user={user_id}, err={e}")
-                yield ("error", {"phase": "create_session", "error": str(e)})
+                yield ("error", _error_payload({"phase": "create_session", "error": str(e)}, trace_id))
                 return
             if session is None:
-                yield ("error", {"phase": "create_session", "error": "创建会话失败"})
+                yield ("error", _error_payload({"phase": "create_session", "error": "创建会话失败"}, trace_id))
                 return
             session_id = session.session_id
+            session_create_time_ms = (time.perf_counter() - create_t0) * 1000
 
             # ---- 2) 跑一轮对话，逐事件转译 ----
-            agg = _TurnAggregate()
+            agg = _TurnAggregate(
+                session_create_time_ms=session_create_time_ms,
+                trace_id=trace_id or "",
+            )
             phase: Optional[str] = None
             text = ""
             try:
@@ -295,7 +414,7 @@ class HeadlessTurnService:
                 )):
                     if ev.type is ChatEventType.ERROR:
                         # 出错即收尾：chat_stream 各出错分支都是发完 error 就返回
-                        yield ("error", dict(ev.data))
+                        yield ("error", _error_payload(dict(ev.data), trace_id))
                         return
                     elif ev.type is ChatEventType.THINKING_DELTA:
                         # 思考内容不外传，只报"在思考"；每轮第一个增量报一次
@@ -312,7 +431,11 @@ class HeadlessTurnService:
                         agg.add_usage(ev.data.get("usage"))
                         if not ev.data.get("tool_calls_count"):
                             # 没有工具调用 = 最后一轮：缓冲的正文就是最终回答
-                            agg.capture_answer(text, ev.data.get("citations"))
+                            agg.capture_answer(
+                                text,
+                                ev.data.get("citations"),
+                                answer_kind=str(ev.data.get("answer_kind") or ""),
+                            )
                             text = ""
                     elif ev.type in _STEP_EVENT_TYPES:
                         # 后面还有步骤：已累积的正文是旁白；阶段清零，下一轮重新报
@@ -320,6 +443,8 @@ class HeadlessTurnService:
                         if text:
                             yield ("note", {"text": text})
                             text = ""
+                        if ev.type is ChatEventType.TOOL_CALL_COMPLETED:
+                            agg.add_tool_completed(ev.data)
                         yield _project_step_event(ev)
                     elif ev.type is ChatEventType.TURN_DONE:
                         agg.set_stats(ev.data)
@@ -327,12 +452,12 @@ class HeadlessTurnService:
                     # tool_call.args_delta / tool_round.done 等不下发
             except Exception as e:  # noqa: BLE001
                 logger.error(f"一次性对话轮事件流异常: session={session_id}, err={e}")
-                yield ("error", {"phase": "chat_stream", "error": str(e)})
+                yield ("error", _error_payload({"phase": "chat_stream", "error": str(e)}, trace_id))
                 return
 
             # ---- 3) 汇总：流走完却没有最终回答属于边界情况 ----
             if agg.answer is None:
-                yield ("error", {"phase": "headless", "error": "对话结束但没有产生最终回答"})
+                yield ("error", _error_payload({"phase": "headless", "error": "对话结束但没有产生最终回答"}, trace_id))
                 return
             yield ("result", agg.as_result())
         finally:

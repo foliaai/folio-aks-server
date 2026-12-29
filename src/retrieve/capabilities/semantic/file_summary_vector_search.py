@@ -36,8 +36,11 @@ class FileSummaryVectorSearch(BaseVectorSearch):
         self,
         embedding_client: Optional[EmbeddingClient] = None,
         milvus_manager: Optional[BaseMilvusManager] = None,
+        *,
+        repository: Optional[FileSummaryRepository] = None,
     ) -> None:
-        repository = FileSummaryRepository(manager=milvus_manager)
+        if repository is None:
+            repository = FileSummaryRepository(manager=milvus_manager)
         super().__init__(repository=repository, embedding_client=embedding_client)
 
     def _build_result_items(self, hits: List[Dict[str, Any]]) -> List[SummaryItem]:

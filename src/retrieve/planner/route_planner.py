@@ -12,9 +12,10 @@
          
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
+import asyncio
 import json
 import re
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from loguru import logger
 
@@ -22,6 +23,7 @@ from src.client.llm import LLMClient, create_llm_client_from_preset
 from src.retrieve.pipeline.route_registry import RouteRegistry
 from src.utils.component_config_manager import get_component_config_manager
 from src.retrieve.pipeline.types import (
+    DEFAULT_RECALL_ROUTES,
     FusionStrategy,
     QueryAnalysis,
     RouteConfig,
@@ -90,7 +92,7 @@ class RoutePlanner:
         Returns:
             RoutePlan 路由计划
         """
-        descriptors = self._registry.list_descriptors()
+        descriptors = await asyncio.to_thread(self._registry.list_descriptors)
         routes_desc = format_routes_description(descriptors)
 
         system_msg = ROUTE_PLANNER_SYSTEM.format(routes_description=routes_desc)
@@ -186,10 +188,7 @@ class RoutePlanner:
         if not valid_routes:
             logger.warning("LLM₁ 未输出有效路由，回退默认")
             valid_routes = [
-                RouteConfig(route="chunk_dense", top_k=top_k * 3),
-                RouteConfig(route="enhanced_chunk_dense", top_k=top_k * 3),
-                RouteConfig(route="bm25_sparse", top_k=top_k * 3),
-                RouteConfig(route="qa_dense", top_k=top_k * 3),
+                RouteConfig(route=name, top_k=top_k * 3) for name in DEFAULT_RECALL_ROUTES
             ]
 
         plan.route_plan = valid_routes

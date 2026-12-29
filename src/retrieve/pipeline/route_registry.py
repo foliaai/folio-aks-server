@@ -11,18 +11,20 @@
          
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
-from typing import Dict, List, Optional, Type
+import threading
+from typing import Callable, Dict, List, Optional, Type
 
 from loguru import logger
 
+from src.db.milvus.repositories import (
+    AtomicQARepository, ChunkRepository, EnhancedChunkRepository,
+    FileSummaryRepository, SectionRepository, SectionSummaryRepository,
+)
 from src.retrieve.capabilities.base import BaseCapability, CapabilityDescriptor
+from src.retrieve.pipeline.milvus_repositories import MilvusRepositories
 
 
-# route_name → (Capability 类, 描述) 的静态注册表
-_ROUTE_DEFINITIONS: Dict[str, Type[BaseCapability]] = {}
-
-
-def _register_defaults() -> Dict[str, Type[BaseCapability]]:
+def _register_defaults(repos: MilvusRepositories) -> Dict[str, Callable[[], BaseCapability]]:
     """延迟加载所有内置路由的 Capability 类"""
     from src.retrieve.capabilities.semantic import (
         ChunkVectorSearch,
@@ -39,13 +41,19 @@ def _register_defaults() -> Dict[str, Type[BaseCapability]]:
     )
 
     return {
-        "chunk_dense": ChunkVectorSearch,
-        "enhanced_chunk_dense": EnhancedChunkVectorSearch,
-        "section_dense": SectionVectorSearch,
-        "qa_dense": QAVectorSearch,
-        "section_summary_dense": SectionSummaryVectorSearch,
-        "file_summary_dense": FileSummaryVectorSearch,
-        "bm25_sparse": BM25Search,
+        "chunk_dense": lambda: ChunkVectorSearch(repository=repos.get(ChunkRepository)),
+        "enhanced_chunk_dense": lambda: EnhancedChunkVectorSearch(
+            repository=repos.get(EnhancedChunkRepository),
+        ),
+        "section_dense": lambda: SectionVectorSearch(repository=repos.get(SectionRepository)),
+        "qa_dense": lambda: QAVectorSearch(repository=repos.get(AtomicQARepository)),
+        "section_summary_dense": lambda: SectionSummaryVectorSearch(
+            repository=repos.get(SectionSummaryRepository),
+        ),
+        "file_summary_dense": lambda: FileSummaryVectorSearch(
+            repository=repos.get(FileSummaryRepository),
+        ),
+        "bm25_sparse": lambda: BM25Search(repository=repos.get(ChunkRepository)),
         "exact_match": ExactMatch,
         "boolean_search": BooleanSearch,
     }
@@ -59,43 +67,67 @@ class RouteRegistry:
     """
 
     def __init__(self) -> None:
-        self._definitions: Dict[str, Type[BaseCapability]] = {}
+        self.repositories = MilvusRepositories()
+        self._definitions: Dict[str, Callable[[], BaseCapability]] = {}
         self._instances: Dict[str, BaseCapability] = {}
+        self._route_locks: Dict[str, threading.Lock] = {}
+        self._state_lock = threading.Lock()
         self._initialized = False
 
     def _ensure_defaults(self) -> None:
-        if not self._initialized:
-            self._definitions = _register_defaults()
-            self._initialized = True
+        if self._initialized:
+            return
+        with self._state_lock:
+            if not self._initialized:
+                self._definitions = _register_defaults(self.repositories)
+                self._initialized = True
+
+    def _route_lock(self, route_name: str) -> threading.Lock:
+        with self._state_lock:
+            if route_name not in self._route_locks:
+                self._route_locks[route_name] = threading.Lock()
+            return self._route_locks[route_name]
 
     def register(
         self, route_name: str, capability_cls: Type[BaseCapability],
     ) -> None:
         """注册（或覆盖）一条路由"""
         self._ensure_defaults()
-        self._definitions[route_name] = capability_cls
-        self._instances.pop(route_name, None)
+        with self._state_lock:
+            self._definitions[route_name] = capability_cls
+            self._instances.pop(route_name, None)
         logger.debug(f"注册路由: {route_name} -> {capability_cls.__name__}")
 
     def unregister(self, route_name: str) -> None:
         """注销一条路由"""
-        self._definitions.pop(route_name, None)
-        self._instances.pop(route_name, None)
+        with self._state_lock:
+            self._definitions.pop(route_name, None)
+            self._instances.pop(route_name, None)
 
     def get(self, route_name: str) -> BaseCapability:
         """获取 Capability 实例（延迟初始化）"""
         self._ensure_defaults()
 
-        if route_name in self._instances:
-            return self._instances[route_name]
-
-        cls = self._definitions.get(route_name)
-        if cls is None:
+        with self._state_lock:
+            existing = self._instances.get(route_name)
+            factory = self._definitions.get(route_name)
+        if existing is not None:
+            return existing
+        if factory is None:
             raise KeyError(f"未注册的路由: {route_name}")
 
-        instance = cls()
-        self._instances[route_name] = instance
-        return instance
+        # 按路由加锁：同一路由首次初始化只创建一个实例，
+        # 不同路由仍可并行初始化，避免首次请求串行加载集合。
+        with self._route_lock(route_name):
+            with self._state_lock:
+                existing = self._instances.get(route_name)
+            if existing is not None:
+                return existing
+
+            instance = factory()
+            with self._state_lock:
+                self._instances[route_name] = instance
+            return instance
 
     def has(self, route_name: str) -> bool:
         self._ensure_defaults()

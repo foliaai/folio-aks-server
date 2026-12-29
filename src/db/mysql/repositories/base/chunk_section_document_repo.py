@@ -55,6 +55,30 @@ class ChunkSectionDocumentRepository(BaseRepository[ChunkSectionDocument]):
             logger.error(f"根据section_id查询失败: {e}")
             return []
     
+    def get_by_section_ids(
+        self,
+        session: Session,
+        section_ids: List[str]
+    ) -> List[ChunkSectionDocument]:
+        """
+        根据多个 section_id 批量查询 Chunk 关联，避免 Summary 下钻 N+1 查询。
+        """
+        if not section_ids:
+            return []
+        try:
+            results = session.query(self.model).filter(
+                self.model.section_id.in_(section_ids),
+                self.model.deleted == 0
+            ).all()
+
+            logger.debug(
+                f"批量查询到{len(results)}个Chunk: sections={len(section_ids)}"
+            )
+            return results
+        except SQLAlchemyError as e:
+            logger.error(f"根据section_id列表批量查询失败: {e}")
+            return []
+
     def get_by_document_id(
         self, 
         session: Session,

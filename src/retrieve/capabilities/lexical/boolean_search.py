@@ -21,6 +21,7 @@
 =================================================="""
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Union
@@ -292,7 +293,10 @@ class BooleanSearch(BaseCapability):
         # 透传 MetadataFilter：先在 MySQL 解析 chunk_id 集合，再注入 _id $in 条件
         # （2026-10-26 起解析失败 fail-closed 返回空集，不再回退无限制查询）
         if filter_has_chunk_scope(query.filters):
-            allowed_ids = resolve_chunk_ids_from_filters(query.filters)
+            allowed_ids = await asyncio.to_thread(
+                resolve_chunk_ids_from_filters,
+                query.filters,
+            )
             if not allowed_ids:
                 # None 理论不可达（前置 filter_has_chunk_scope 已保证）；
                 # 空集 = 无命中或解析失败，均按空结果处理

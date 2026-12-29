@@ -13,6 +13,7 @@
     2026/08/18 - 取消 QA 直答短路：≥θ 置顶 QA + 依据 chunk，其它路照常精排
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
+import asyncio
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
@@ -20,6 +21,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 from loguru import logger
 
 from src.client.embedding import EmbeddingClient, create_embedding_client
+from src.retrieve.pipeline.embedding_cache import RequestEmbeddingCache
 from src.retrieve.pipeline.fusion import create_fusion
 from src.retrieve.pipeline.granularity_alignment import GranularityAligner
 from src.retrieve.pipeline.parallel_recall import (
@@ -30,9 +32,9 @@ from src.retrieve.pipeline.parallel_recall import (
 from src.retrieve.pipeline.rerank import RerankStage
 from src.retrieve.pipeline.route_registry import RouteRegistry
 from src.retrieve.pipeline.types import (
+    DEFAULT_RECALL_ROUTES,
     DirectAnswer,
     FusedCandidate,
-    FusionStrategy,
     PhaseTimings,
     RecallResult,
     RecallStats,
@@ -45,6 +47,7 @@ from src.retrieve.pipeline.types import (
 from src.retrieve.types.enums import SearchMode
 from src.retrieve.types.query import MetadataFilter
 from src.retrieve.types.result import ChunkItem, RetrieveResult
+from src.utils.retrieval_trace import trace_pipeline
 
 
 # qa_dense top1 ≥ 此阈值且 answer 非空 → 置顶 QA + 依据 chunk（不短路、不进精排）
@@ -90,7 +93,7 @@ class RetrieveService:
         self._embedding_client = embedding_client
 
         self._recall_executor = ParallelRecallExecutor(self._registry)
-        self._aligner = GranularityAligner()
+        self._aligner = GranularityAligner(repositories=self._registry.repositories)
         self._rerank_stage = RerankStage()
 
         self._planner = None
@@ -111,8 +114,22 @@ class RetrieveService:
             self._planner = RoutePlanner(registry=self._registry)
         return self._planner
 
+    async def prewarm(self) -> List[str]:
+        """检查集合并初始化默认路由，不执行检索；返回未就绪的路由。"""
+        await self._registry.repositories.prewarm()
+        self._get_embedding_client()
+        ready, _ = await self._recall_executor.initialize_routes(DEFAULT_RECALL_ROUTES)
+        failed = [name for name in DEFAULT_RECALL_ROUTES if name not in ready]
+        summary = f"默认检索路由预热成功 {len(ready)}/{len(DEFAULT_RECALL_ROUTES)}"
+        if failed:
+            logger.warning(f"{summary}，失败路由: {', '.join(failed)}")
+        else:
+            logger.info(summary)
+        return failed
+
     # ==================== 完整 Pipeline ====================
 
+    @trace_pipeline
     async def retrieve(
         self,
         request: RetrieveRequest,
@@ -232,7 +249,7 @@ class RetrieveService:
         self, capability_name: str, **kwargs: Any,
     ) -> RetrieveResult:
         """直接调用单个原子能力（旁路模式）"""
-        capability = self._registry.get(capability_name)
+        capability = await asyncio.to_thread(self._registry.get, capability_name)
         return await capability.execute(**kwargs)
 
     # ==================== 内部方法 ====================
@@ -268,21 +285,32 @@ class RetrieveService:
 
         await self._emit_progress(on_progress, "searching")
 
-        # Phase 2: 并行多路召回
+        # Phase 2: 并行多路召回。请求级缓存只在存在语义路由时创建，
+        # 避免 exact_match / boolean_search 等纯词法路径额外初始化 EmbeddingClient。
+        # 计时覆盖 EmbeddingClient 构造、capability 初始化与并行召回，
+        # 避免冷启动准备时间隐藏在阶段耗时之外。
         t = time.perf_counter()
+        has_semantic_route = any(
+            is_semantic_route(route_cfg.route)
+            for route_cfg in route_plan.route_plan
+        )
+        embedding_cache = (
+            RequestEmbeddingCache(self._get_embedding_client())
+            if has_semantic_route else None
+        )
+
         recall_results: List[RecallResult] = await self._recall_executor.execute(
             routes=route_plan.route_plan,
             query_text=query_text,
             filters=filters,
+            embedding_cache=embedding_cache,
         )
         timings.recall_ms = (time.perf_counter() - t) * 1000
 
         # 路由 top_k 查表（recall_results 里没有 top_k，从 plan 取）
         top_k_map = {r.route: r.top_k for r in route_plan.route_plan}
         # Phase 2 统计：每路原始召回数 + 前 N 个 chunk_id
-        recall_stats.routes = self._build_route_stats(
-            recall_results, top_k_map, aligned=False,
-        )
+        recall_stats.routes = self._build_route_stats(recall_results, top_k_map)
 
         if not recall_results:
             return empty
@@ -300,20 +328,16 @@ class RetrieveService:
                     f"其它路继续 align/fusion/rerank"
                 )
 
-        # 获取 query 向量（用于跨粒度对齐的 in-memory 精排）
-        query_vector = None
-        try:
-            client = self._get_embedding_client()
-            query_vector = await client.aembed(query_text)
-        except Exception as e:
-            logger.warning(f"获取 query 向量失败，跳过 in-memory 精排: {e}")
-
         # Phase 3: 跨粒度对齐
         t = time.perf_counter()
         aligned_results = await self._aligner.align(
-            recall_results, query_vector,
+            recall_results,
+            query_text=query_text,
+            embedding_cache=embedding_cache,
         )
         timings.alignment_ms = (time.perf_counter() - t) * 1000
+        if embedding_cache is not None:
+            recall_stats.embedding_stats = embedding_cache.stats()
         # Phase 3 统计：回填每路对齐后 chunk 数（section/qa/summary 路由展开后会变）
         self._fill_aligned_counts(recall_stats.routes, aligned_results)
 
@@ -336,10 +360,14 @@ class RetrieveService:
 
         pinned_ids = self._pinned_chunk_id_set(pinned_qa)
         pinned_evidence: List[ChunkItem] = []
-        if pinned_qa is not None:
-            pinned_evidence = await self._hydrate_pinned_evidence(pinned_qa)
+        pinned_evidence_task = (
+            asyncio.create_task(self._hydrate_pinned_evidence(pinned_qa))
+            if pinned_qa is not None else None
+        )
 
         if not fused:
+            if pinned_evidence_task is not None:
+                pinned_evidence = await pinned_evidence_task
             return _PipelineResult(
                 items=[],
                 timings=timings,
@@ -353,16 +381,27 @@ class RetrieveService:
 
         # Phase 5: Rerank（可选）
         await self._emit_progress(on_progress, "reranking")
-        if enable_rerank:
-            t = time.perf_counter()
-            items = await self._rerank_stage.rerank(
-                query=query_text,
-                candidates=rerank_input,
-                top_k=top_k,
-            )
-            timings.rerank_ms = (time.perf_counter() - t) * 1000
-        else:
-            items = RerankStage._candidates_to_items(rerank_input[:top_k])
+        try:
+            if enable_rerank:
+                t = time.perf_counter()
+                items = await self._rerank_stage.rerank(
+                    query=query_text,
+                    candidates=rerank_input,
+                    top_k=top_k,
+                )
+                timings.rerank_ms = (time.perf_counter() - t) * 1000
+            else:
+                items = RerankStage._candidates_to_items(rerank_input[:top_k])
+        except Exception:
+            if pinned_evidence_task is not None:
+                if not pinned_evidence_task.done():
+                    pinned_evidence_task.cancel()
+                elif not pinned_evidence_task.cancelled():
+                    pinned_evidence_task.exception()
+            raise
+
+        if pinned_evidence_task is not None:
+            pinned_evidence = await pinned_evidence_task
 
         items = self._drop_pinned_chunks(items, pinned_ids)
 
@@ -408,20 +447,21 @@ class RetrieveService:
     def _build_route_stats(
         recall_results: List[RecallResult],
         top_k_map: Dict[str, int],
-        aligned: bool = False,
     ) -> List[RouteRecallStat]:
         """从召回结果构建每路统计（Phase 2 原始召回数 + 前 N 个 chunk_id）。"""
         stats: List[RouteRecallStat] = []
         for rr in recall_results:
             sample = [
                 it.chunk_id for it in rr.items[:_RECALL_STATS_CHUNK_ID_CAP]
-                if getattr(it, "chunk_id", None)
+                if it.chunk_id
             ]
             stats.append(RouteRecallStat(
                 route=rr.route,
                 top_k=top_k_map.get(rr.route, 0),
                 recalled_count=rr.total_count or len(rr.items),
                 execution_time_ms=rr.execution_time_ms,
+                embedding_time_ms=rr.embedding_time_ms,
+                initialization_time_ms=rr.initialization_time_ms,
                 sample_chunk_ids=sample,
             ))
         return stats
@@ -589,10 +629,7 @@ class RetrieveService:
         recall_top_k = request.top_k * 3
         return RoutePlan(
             route_plan=[
-                RouteConfig(route="chunk_dense", top_k=recall_top_k),
-                RouteConfig(route="enhanced_chunk_dense", top_k=recall_top_k),
-                RouteConfig(route="bm25_sparse", top_k=recall_top_k),
-                RouteConfig(route="qa_dense", top_k=recall_top_k),
+                RouteConfig(route=name, top_k=recall_top_k) for name in DEFAULT_RECALL_ROUTES
             ],
             rerank_top_n=min(recall_top_k * 2, 100),
         )
