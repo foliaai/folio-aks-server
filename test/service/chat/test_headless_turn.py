@@ -156,9 +156,14 @@ async def _collect(
     service: HeadlessTurnService,
     body: TurnRunRequest,
     user_id: str,
+    *,
+    trace_id: str = "",
 ) -> List[Tuple[str, Dict[str, Any]]]:
     """消费完整事件流并等后台软删落地，返回 (event_name, data) 帧"""
-    frames = [(name, data) async for name, data in service.run(body, user_id)]
+    frames = [
+        (name, data)
+        async for name, data in service.run(body, user_id, trace_id=trace_id)
+    ]
     await _await_pending_cleanups()
     return frames
 
@@ -202,8 +207,24 @@ def _three_round_script() -> List[ChatEvent]:
             result_brief=_LONG_BRIEF,
             items_added=8, time_ms=1900.5,
             retrieval_chunks=[{"chunk_id": "ck_pay_1"}],
-            retrieval_params={"top_k": 8},
-            recall_stats={"hits": 8},
+            retrieval_params={
+                "top_k": 8,
+                "execution_time_ms": 1800.0,
+                "phase_timings": {
+                    "planning_ms": 100.0,
+                    "recall_ms": 1200.0,
+                    "alignment_ms": 200.0,
+                    "fusion_ms": 50.0,
+                    "rerank_ms": 250.0,
+                },
+            },
+            recall_stats={
+                "hits": 8,
+                "routes": [
+                    {"route": "chunk_dense", "execution_time_ms": 1200.0, "embedding_time_ms": 300.0},
+                    {"route": "qa_dense", "execution_time_ms": 900.0, "embedding_time_ms": 200.0},
+                ],
+            },
             tool_message_id="tm_1",
             execution_model="fast",
         ),
@@ -240,6 +261,8 @@ def _three_round_script() -> List[ChatEvent]:
         _ev(
             ChatEventType.TURN_DONE,
             rounds=3, tool_calls_count=2, total_time_ms=9400.5,
+            llm_time_ms=6800.0, retrieval_time_ms=0.0, tool_time_ms=2020.5,
+            citation_time_ms=45.0, persistence_time_ms=90.0, scope_time_ms=12.0,
             user_message_id="m0", assistant_message_ids=["a1", "a2", "a3"],
         ),
     ]
@@ -260,7 +283,7 @@ async def test_three_rounds_frames() -> bool:
         query="对比 A、B 两份供应商合同的付款条款",
         knowledge_base_ids=["kb_1"],
     )
-    frames = await _collect(service, body, "u_turn")
+    frames = await _collect(service, body, "u_turn", trace_id="trace-headless-test")
 
     expected_names = [
         "phase", "phase", "note", "tool_call.started", "retrieval.progress",
@@ -316,8 +339,36 @@ async def test_three_rounds_frames() -> bool:
     if result.get("citations") != _FINAL_CITATIONS:
         _fail(f"citations 应为最后一个 message.done 的引用: {result.get('citations')}")
         return False
-    if result.get("stats") != {"rounds": 3, "tool_calls": 2, "time_ms": 9400.5}:
-        _fail(f"stats 应来自 turn.done: {result.get('stats')}")
+    expected_stats = {
+        "rounds": 3,
+        "tool_calls": 2,
+        "time_ms": 9400.5,
+        "llm_time_ms": 6800.0,
+        "retrieval_time_ms": 0.0,
+        "tool_time_ms": 2020.5,
+        "citation_time_ms": 45.0,
+        "persistence_time_ms": 90.0,
+        "scope_time_ms": 12.0,
+        "trace_id": "trace-headless-test",
+        "search_calls": 1,
+        "search_tool_time_ms_total": 1900.5,
+        "search_tool_time_ms_max": 1900.5,
+        "retrieval_execution_ms_total": 1800.0,
+        "retrieval_execution_ms_max": 1800.0,
+        "retrieval_planning_ms_total": 100.0,
+        "retrieval_embedding_ms_total": 500.0,
+        "retrieval_recall_ms_total": 1200.0,
+        "retrieval_alignment_ms_total": 200.0,
+        "retrieval_fusion_ms_total": 50.0,
+        "retrieval_rerank_ms_total": 250.0,
+    }
+    actual_stats = dict(result.get("stats") or {})
+    session_create_ms = actual_stats.pop("session_create_time_ms", None)
+    if not isinstance(session_create_ms, (int, float)) or session_create_ms < 0:
+        _fail(f"stats 应包含建会话耗时: {result.get('stats')}")
+        return False
+    if actual_stats != expected_stats:
+        _fail(f"stats 应包含 turn 与检索分阶段耗时: {result.get('stats')}")
         return False
     if result.get("usage") != {
         "prompt_tokens": 600, "completion_tokens": 100,
@@ -360,6 +411,9 @@ async def test_three_rounds_frames() -> bool:
         return False
     if create.get("knowledge_base_ids") != ["kb_1"] or create.get("folder_id") is not None:
         _fail(f"建会话 scope 参数不正确: {create}")
+        return False
+    if create.get("enable_multimodal") is not True:
+        _fail(f"首页一次性会话应允许服务端按任务启用读图工具: {create}")
         return False
     if create.get("thinking_level") != "off":
         _fail(f"thinking_level=None 应落默认 off: {create.get('thinking_level')}")
@@ -434,12 +488,12 @@ async def test_error_event_stops_stream() -> bool:
     sessions = _FakeSessionService(session=_FakeTurnSession("sess_turn_3"))
     chat = _FakeChatService(script)
     service = HeadlessTurnService(chat_service=chat, session_service=sessions)
-    frames = await _collect(service, TurnRunRequest(query="问题"), "u_turn3")
+    frames = await _collect(service, TurnRunRequest(query="问题"), "u_turn3", trace_id="trace-error-test")
 
     if frames != [
         ("phase", {"value": "thinking"}),
         ("phase", {"value": "writing"}),
-        ("error", {"phase": "llm_stream", "error": "模型连接中断"}),
+        ("error", {"phase": "llm_stream", "error": "模型连接中断", "trace_id": "trace-error-test"}),
     ]:
         _fail(f"事件序列不正确: {frames}")
         return False

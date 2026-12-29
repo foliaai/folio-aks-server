@@ -833,6 +833,25 @@ class ChatSessionService:
             "summary_count": summary_count,
         }
 
+    async def load_alias_metadata(
+        self,
+        *,
+        session_id: str,
+        limit: int = 100000,
+    ) -> List[Dict[str, Any]]:
+        """加载 assistant alias metadata 的轻量投影。
+
+        目录元数据 fast path 只需要正确延续 ``[cN]`` 编号，不需要完整对话历史；
+        返回形状是带 ``metadata`` 字段的原始文档，可直接传给
+        ``rebuild_alias_map_from_history``。
+        """
+        loader = getattr(self._message_repo, "list_alias_metadata_by_session", None)
+        if loader is None:
+            logger.warning("message_repo 不支持 alias metadata 投影，按空 alias map 继续")
+            return []
+        rows = await loader(session_id, limit=limit)
+        return [row for row in rows if isinstance(row, dict) and row.get("metadata")]
+
     async def load_full_history(
         self,
         *,

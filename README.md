@@ -157,6 +157,8 @@ docker compose up -d aks-api aks-workers
 
 `docker-compose.yml` 假设基础设（mysql/mongodb/redis/kafka/milvus/neo4j/logto/litellm/bge-m3/vllm）已在外部网络就绪，AKS 仅起 API 与 Workers 两个容器。
 
+Knowledge MCP 默认关闭。参见[生产和 JP 的独立部署、共享网络、灰度与回退](deploy/knowledge/README.md)。
+
 </details>
 
 ---

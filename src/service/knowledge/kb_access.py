@@ -28,10 +28,12 @@ from dataclasses import dataclass
 from typing import Optional, Sequence
 
 from fastapi import HTTPException
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.db.mysql.connection.factory import get_mysql_manager
 from src.db.mysql.models.business.knowledge_base import KnowledgeBase
+from src.db.mysql.models.business.team_member import TeamMember
 from src.db.mysql.repositories.business.knowledge_base_repo import (
     knowledge_base_repo,
 )
@@ -143,10 +145,12 @@ def has_read_any_kb(
     return False
 
 
-def readable_kbs(session: Session, user_id: str) -> list[KnowledgeBase]:
+def readable_kbs(
+    session: Session, user_id: str, ids: Optional[Sequence[str]] = None,
+) -> list[KnowledgeBase]:
     """与知识库列表使用同一口径，不按上传者推断可读范围。"""
-    team_ids = team_member_repo.list_team_ids_by_user(session, user_id)
-    return knowledge_base_repo.get_accessible(session, user_id, team_ids)
+    team_ids = select(TeamMember.team_id).where(TeamMember.user_id == user_id)
+    return knowledge_base_repo.get_accessible(session, user_id, team_ids, knowledge_base_ids=ids)
 
 
 def resolve_kb_scope(
@@ -157,7 +161,7 @@ def resolve_kb_scope(
     if len(ids) == 1:
         return [require_kb_access(session, user_id, ids[0], level="read")]
 
-    readable = readable_kbs(session, user_id)
+    readable = readable_kbs(session, user_id, ids or None)
     if not ids:
         if not readable:
             raise HTTPException(status_code=403, detail="当前没有可读取的知识库")

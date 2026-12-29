@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
@@ -62,6 +63,8 @@ def _ensure_litellm_initialized() -> None:
     global _LITELLM_INITIALIZED
     if _LITELLM_INITIALIZED:
         return
+
+    os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "true")
 
     import litellm  # noqa: WPS433 (deferred import)
 

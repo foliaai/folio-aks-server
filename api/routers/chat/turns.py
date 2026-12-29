@@ -27,21 +27,31 @@
 from __future__ import annotations
 
 import json
+import re
+import uuid
 from typing import Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from loguru import logger
 
 from api.dependencies.auth import get_current_user_id
 from api.routers.chat.sessions import _get_service as _get_session_service
-from api.routers.chat.ws import _get_chat_service
+from api.routers.chat.ws import get_chat_service
 from api.schemas.chat import TurnRunRequest
 from src.service.chat.headless_turn_service import HeadlessTurnService
 from src.utils.config_manager import get_config_manager
 
 
 router = APIRouter(tags=["Chat / Turns"])
+
+_TRACE_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+
+def _resolve_trace_id(raw: Optional[str]) -> str:
+    if raw and _TRACE_ID_RE.fullmatch(raw):
+        return raw
+    return f"aks-turn-{uuid.uuid4().hex[:16]}"
 
 
 # ============================================================
@@ -75,7 +85,7 @@ def _get_service() -> HeadlessTurnService:
     global _turn_service
     if _turn_service is None:
         _turn_service = HeadlessTurnService(
-            chat_service=_get_chat_service(),
+            chat_service=get_chat_service(),
             session_service=_get_session_service(),
             default_model=_default_model(),
         )
@@ -91,6 +101,7 @@ def _get_service() -> HeadlessTurnService:
 @router.post("/turns", summary="一次性对话轮（SSE）")
 async def run_turn(
     body: TurnRunRequest,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
 ) -> StreamingResponse:
     """建临时会话跑完一轮对话，以 SSE 逐帧返回
@@ -100,17 +111,19 @@ async def run_turn(
     始终 200。
     """
     service = _get_service()
+    trace_id = _resolve_trace_id(request.headers.get("x-trace-id"))
     logger.info(
         f"POST /turns: user={user_id}, kbs={len(body.knowledge_base_ids)}, "
-        f"folder={body.folder_id or '-'}, model={body.model or '-'}"
+        f"folder={body.folder_id or '-'}, model={body.model or '-'}, "
+        f"trace_id={trace_id}"
     )
 
     async def event_stream():
-        async for name, data in service.run(body, user_id):
+        async for name, data in service.run(body, user_id, trace_id=trace_id):
             yield f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache"},
+        headers={"Cache-Control": "no-cache", "X-Trace-Id": trace_id},
     )

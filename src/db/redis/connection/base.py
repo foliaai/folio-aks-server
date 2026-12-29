@@ -79,7 +79,7 @@ class BaseRedisManager(ABC):
             
             self.pool = await self._create_pool()
             self._initialized = True
-            logger.info(f"Redis 连接池初始化成功: {self.get_redis_url()}")
+            logger.info("Redis 连接池初始化成功")
     
     @asynccontextmanager
     async def get_connection(self) -> AsyncGenerator[Any, None]:

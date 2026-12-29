@@ -12,6 +12,7 @@
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 
+import threading
 from typing import Literal, Optional, Dict, Any
 from loguru import logger
 from src.db.mysql.connection.base import BaseMySQLManager
@@ -28,6 +29,7 @@ class MySQLManagerFactory:
     """MySQL 连接管理器工厂"""
     
     _managers: Dict[str, BaseMySQLManager] = {}
+    _lock = threading.Lock()
     
     @classmethod
     def get_manager(
@@ -82,45 +84,47 @@ class MySQLManagerFactory:
                 )
                 db_type = "mysql"
         
-        # 检查是否已创建该类型的管理器
-        if db_type in cls._managers:
-            return cls._managers[db_type]
+        # 创建/读取单例时持锁，避免并发首次使用线程重复创建连接管理器
+        with cls._lock:
+            # 检查是否已创建该类型的管理器
+            if db_type in cls._managers:
+                return cls._managers[db_type]
         
-        # 创建新的管理器
-        if db_type == "sqlite":
-            # 从配置文件读取 SQLite 配置
-            db_path = kwargs.get("db_path", config_manager.get("mysql.sqlite_db_path", "data/sqlite.db"))
-            echo = kwargs.get("echo", config_manager.get("mysql.sqlite_echo", False))
-            manager = SQLiteManager(
-                db_path=db_path,
-                echo=echo
-            )
-        elif db_type == "mysql":
-            # 从配置读取 MySQL Server 配置（host/database 由 env 注入）
-            mysql_config = config_manager.get_mysql_config()
-            manager = MySQLServerManager(
-                host=kwargs.get("host") if "host" in kwargs else mysql_config.get("host"),
-                port=kwargs.get("port") if "port" in kwargs else mysql_config.get("port"),
-                user=kwargs.get("user") if "user" in kwargs else mysql_config.get("user"),
-                password=kwargs.get("password") if "password" in kwargs else None,
-                database=kwargs.get("database") if "database" in kwargs else mysql_config.get("database"),
-                pool_size=kwargs.get("pool_size") if "pool_size" in kwargs else mysql_config.get("pool_size", 5),
-                max_overflow=kwargs.get("max_overflow") if "max_overflow" in kwargs else mysql_config.get("max_overflow", 10),
-                pool_timeout=kwargs.get("pool_timeout") if "pool_timeout" in kwargs else mysql_config.get("pool_timeout", 30),
-                pool_recycle=kwargs.get("pool_recycle") if "pool_recycle" in kwargs else mysql_config.get("pool_recycle", 3600),
-                echo=kwargs.get("echo") if "echo" in kwargs else mysql_config.get("echo", False)
-            )
-        else:
-            raise ValueError(
-                f"不支持的数据库类型: {db_type}，"
-                f"支持的类型: sqlite, mysql"
-            )
+            # 创建新的管理器
+            if db_type == "sqlite":
+                # 从配置文件读取 SQLite 配置
+                db_path = kwargs.get("db_path", config_manager.get("mysql.sqlite_db_path", "data/sqlite.db"))
+                echo = kwargs.get("echo", config_manager.get("mysql.sqlite_echo", False))
+                manager = SQLiteManager(
+                    db_path=db_path,
+                    echo=echo
+                )
+            elif db_type == "mysql":
+                # 从配置读取 MySQL Server 配置（host/database 由 env 注入）
+                mysql_config = config_manager.get_mysql_config()
+                manager = MySQLServerManager(
+                    host=kwargs.get("host") if "host" in kwargs else mysql_config.get("host"),
+                    port=kwargs.get("port") if "port" in kwargs else mysql_config.get("port"),
+                    user=kwargs.get("user") if "user" in kwargs else mysql_config.get("user"),
+                    password=kwargs.get("password") if "password" in kwargs else None,
+                    database=kwargs.get("database") if "database" in kwargs else mysql_config.get("database"),
+                    pool_size=kwargs.get("pool_size") if "pool_size" in kwargs else mysql_config.get("pool_size", 5),
+                    max_overflow=kwargs.get("max_overflow") if "max_overflow" in kwargs else mysql_config.get("max_overflow", 10),
+                    pool_timeout=kwargs.get("pool_timeout") if "pool_timeout" in kwargs else mysql_config.get("pool_timeout", 30),
+                    pool_recycle=kwargs.get("pool_recycle") if "pool_recycle" in kwargs else mysql_config.get("pool_recycle", 3600),
+                    echo=kwargs.get("echo") if "echo" in kwargs else mysql_config.get("echo", False)
+                )
+            else:
+                raise ValueError(
+                    f"不支持的数据库类型: {db_type}，"
+                    f"支持的类型: sqlite, mysql"
+                )
         
-        # 缓存管理器实例
-        cls._managers[db_type] = manager
-        logger.info(f"创建 {db_type} 连接管理器")
+            # 缓存管理器实例
+            cls._managers[db_type] = manager
+            logger.info(f"创建 {db_type} 连接管理器")
         
-        return manager
+            return manager
     
     @classmethod
     def close_all(cls) -> None:

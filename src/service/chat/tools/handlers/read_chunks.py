@@ -72,6 +72,14 @@ SCHEMA: ToolSchema = {
 }
 
 
+async def read_texts(ids: List[str]) -> Dict[str, str]:
+    from src.db.mongodb.repositories.chunk_data_repository import ChunkDataRepository
+    from src.types.utils.chunk_search_text import resolve_chunk_display_text
+
+    rows = await ChunkDataRepository().get_by_ids(ids)
+    return {str(row.id): resolve_chunk_display_text(row) for row in rows}
+
+
 async def handle(
     kit: KnowledgeNavToolKit,
     chunk_ids: List[str],
@@ -95,21 +103,11 @@ async def handle(
             )
         return early_error
 
-    from src.db.mongodb.repositories.chunk_data_repository import (
-        ChunkDataRepository,
-    )
-
     try:
-        chunk_data_list = await ChunkDataRepository().get_by_ids(real_ids)
+        text_map = await read_texts(real_ids)
     except Exception as e:  # noqa: BLE001
         logger.warning(f"read_chunks 取 ChunkData 异常: {e}")
         return f"read_chunks 失败: {e}"
-
-    from src.types.utils.chunk_search_text import resolve_chunk_display_text
-
-    text_map: Dict[str, str] = {}
-    for chunk_data in chunk_data_list:
-        text_map[str(chunk_data.id)] = resolve_chunk_display_text(chunk_data)
 
     lines: List[str] = [
         f"read_chunks: 已返回 {len(text_map)}/{len(real_ids)} 条完整 chunk 正文"

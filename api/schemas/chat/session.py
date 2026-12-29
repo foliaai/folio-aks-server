@@ -108,6 +108,8 @@ class CitationItem(BaseModel):
     file_id: Optional[str] = None
     file_name: Optional[str] = None
     preview: Optional[str] = None
+    # 目录/文件元数据引用标记；缺省表示正文 chunk 引用
+    source_type: Optional[str] = None
 
     # Phase B：session 级 chunk alias（cN）
     alias: Optional[str] = None
@@ -128,6 +130,8 @@ class ToolCallItem(BaseModel):
     retrieval_params: Optional[Dict[str, Any]] = None
     # 召回链路统计（独立于查询参数）：每路 recalled/aligned/final + 融合/rerank 计数 + chunk_id 截断列表
     recall_stats: Optional[Dict[str, Any]] = None
+    retrieval_timing: Optional[Dict[str, Any]] = None
+    skipped: Optional[bool] = None
     time_ms: Optional[float] = None
     execution_model: Optional[str] = None
 

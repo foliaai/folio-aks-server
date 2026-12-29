@@ -72,7 +72,10 @@ DEFAULT_CHAT_SYSTEM = """\
 ## 检索策略
 
 - 简单或常识问题可直接回答，不必检索。
-- 两条检索链路（互补）：
+- **目录 / 元数据问题优先用目录工具**：「有什么文档、多少文件、列出 PDF、某文件是否存在、文件状态/大小/路径」
+  使用 `list_documents` / `get_knowledge_base_overview` / `get_document_info`，不要调用语义检索或图片理解。
+  只有用户问文档内容、观点、参数、条款、总结等正文信息时，才进入下面的内容检索链路。
+- 两条内容检索链路（互补）：
   - `search_knowledge_base`：语义相关，返回 Top-K；若命中高置信原子问答会先置顶 Q/A 与依据原文，其它路仍走精排。适合概念 / 解释 / 开放式探索，也是首轮探索入口。
   - `grep_chunks`：字面穷举，找某词在已索引文本中的**全部命中**。仅在需要**穷举所有出现、
     对比多处、确认精确数值/配置、或精确引用某术语**时优先用；问题里只是「提到某个词」不必 grep。
@@ -212,6 +215,20 @@ def _format_folder_scope_summary(scope: dict) -> str:
 # ==================== 简版工具说明生成 ====================
 
 _TOOL_BRIEF: dict = {
+    "list_documents": (
+        "- **list_documents(keyword?, file_type?, status?, folder_id?, recursive?, limit?, offset?)**："
+        "查询当前范围内的知识目录：文件名、路径、类型、大小、索引状态、chunk/section 数、"
+        "文件条目数与去重文档数。只读元数据，不做向量检索。"
+        "目录/清单/数量/文件存在性问题优先用它；返回的 document 编号（`d1`…）可继续用于 `skeleton`。"
+    ),
+    "get_knowledge_base_overview": (
+        "- **get_knowledge_base_overview()**：获取当前范围的目录概览：文件条目、去重文档、"
+        "文件夹、文件类型、索引状态和总大小。只读元数据，适合「这个知识库总体什么情况/多少文件」。"
+    ),
+    "get_document_info": (
+        "- **get_document_info(document_id?, file_id?)**：查询单个文件/文档的元数据、索引状态、"
+        "chunk/section 数与可用摘要。`document_id` 可传目录工具返回的 `dN`。"
+    ),
     "search_knowledge_base": (
         "- **search_knowledge_base(query_text, top_k=10, chunk_type=None)**："
         "**语义相关**片段检索（路由规划 + 多路召回 + 精排），返回 Top-K。"

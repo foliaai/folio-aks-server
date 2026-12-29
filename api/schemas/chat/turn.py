@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class TurnRunRequest(BaseModel):
@@ -67,11 +67,36 @@ class TurnRunRequest(BaseModel):
 
 
 class TurnRunStats(BaseModel):
-    """对话轮的执行统计（来自 turn.done 事件）"""
+    """对话轮的执行统计（来自 turn.done 事件与检索工具汇总）"""
 
     rounds: int = Field(0, description="实际 LLM 调用次数")
     tool_calls: int = Field(0, description="工具被调用的总次数")
     time_ms: float = Field(0.0, description="整轮耗时（毫秒）")
+    session_create_time_ms: float = Field(0.0, description="临时会话创建耗时")
+    scope_time_ms: float = Field(0.0, description="授权与范围解析耗时")
+    retrieval_time_ms: float = Field(0.0, description="服务端初始检索耗时（当前通常为 0）")
+    llm_time_ms: float = Field(0.0, description="各次模型流式调用耗时合计")
+    llm_round_ms: dict[str, float] = Field(default_factory=dict, description="按调用序号（从 1 开始）记录模型流式耗时")
+    llm_first_token_ms_total: float = Field(0.0, description="各次模型首个输出事件耗时合计")
+    llm_first_token_ms_max: float = Field(0.0, description="单次模型首个输出事件最大耗时")
+    tool_time_ms: float = Field(0.0, description="工具执行墙钟耗时合计")
+    citation_time_ms: float = Field(0.0, description="引用补全耗时合计")
+    persistence_time_ms: float = Field(0.0, description="消息持久化耗时合计")
+    search_calls: int = Field(0, description="正文检索工具调用次数")
+    search_tool_time_ms_total: float = Field(0.0, description="检索工具外层耗时合计")
+    search_tool_time_ms_max: float = Field(0.0, description="单次检索工具外层最大耗时")
+    retrieval_execution_ms_total: float = Field(0.0, description="检索器内部总耗时合计")
+    retrieval_execution_ms_max: float = Field(0.0, description="单次检索器内部最大耗时")
+    retrieval_embedding_ms_total: float = Field(0.0, description="各路查询向量化耗时合计（并行通道成本口径）")
+    retrieval_planning_ms_total: float = Field(0.0, description="查询规划耗时合计")
+    retrieval_recall_ms_total: float = Field(0.0, description="召回耗时合计")
+    retrieval_alignment_ms_total: float = Field(0.0, description="跨粒度对齐耗时合计")
+    retrieval_fusion_ms_total: float = Field(0.0, description="融合耗时合计")
+    retrieval_rerank_ms_total: float = Field(0.0, description="精排耗时合计")
+    budget_stop_reason: Optional[str] = Field(None, description="工具预算触发原因")
+    trace_id: Optional[str] = Field(None, description="跨服务关联 ID")
+
+    model_config = ConfigDict(extra="allow")
 
 
 class TurnRunUsage(BaseModel):
@@ -86,7 +111,8 @@ class TurnRunUsage(BaseModel):
 class TurnRunResult(BaseModel):
     """result 帧载荷：最终回答 + 引用 + 统计 + 用量"""
 
-    answer: str = Field(..., description="最终回答正文（含 [cN] 引用标记）")
+    answer: str = Field(..., description="最终回答正文；正文证据回答含 [cN] 引用标记，目录元数据答案不含")
+    answer_kind: Optional[str] = Field(None, description="答案类型；catalog 表示确定性知识目录元数据答案")
     citations: List[Dict[str, Any]] = Field(
         default_factory=list,
         description="最后一个 message.done 帧的 citations，原样透传",

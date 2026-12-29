@@ -105,6 +105,13 @@ class Citation(PydanticBaseModel):
     preview: Optional[str] = Field(
         None, description="片段正文摘要（截断至 200 字符）",
     )
+    source_type: Optional[str] = Field(
+        None,
+        description=(
+            "引用来源类型：缺省为 chunk 内容片段；file_metadata 表示文件级元数据，"
+            "catalog_metadata 表示知识目录查询结果。用于避免把目录证据伪装成正文片段。"
+        ),
+    )
 
     model_config = ConfigDict(extra="ignore")
 
@@ -135,6 +142,12 @@ class ToolCallRecord(PydanticBaseModel):
     # 召回结果统计（独立于检索参数）：每路召回/对齐/最终计数 + chunk_id 截断列表，供前端「召回链路」栏目
     recall_stats: Optional[Dict[str, Any]] = Field(
         None, description="召回链路统计（每路 recalled/aligned/final 计数 + 融合/rerank 计数 + chunk_id 截断列表）",
+    )
+    retrieval_timing: Optional[Dict[str, Any]] = Field(
+        None, description="正文检索的分阶段耗时与通道向量化耗时",
+    )
+    skipped: Optional[bool] = Field(
+        None, description="因执行预算或重复调用而未实际执行",
     )
     time_ms: Optional[float] = Field(
         None, description="工具执行耗时（毫秒）",

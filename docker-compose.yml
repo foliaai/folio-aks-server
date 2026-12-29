@@ -30,6 +30,11 @@ services:
     restart: unless-stopped
     env_file:
       - .env.production
+    # Only the API accepts internal knowledge requests.
+    environment:
+      KNOWLEDGE_MCP_ENABLED: "false"
+      KNOWLEDGE_AGENT_AKS_TOKEN: ""
+      KNOWLEDGE_SKILL_AKS_TOKEN: ""
     volumes:
       - ./config:/app/config:ro
     command: ["uv", "run", "python", "scripts/start_all_workers.py"]

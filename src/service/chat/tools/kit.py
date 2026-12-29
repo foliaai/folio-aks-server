@@ -20,6 +20,8 @@ from src.service.chat.chunk_alias_map import NavAliasMap
 from src.service.chat.tools.handlers import ALL_TOOL_DEFINITIONS
 from src.service.chat.tools.registry import BUILTIN_NAV_SCHEMAS, DEFAULT_NAV_TOOLS
 from src.service.chat.tools.runtime import get_current_tool_call_id, set_current_tool_call_id
+from src.service.knowledge.inline_scope import CatalogSelection
+from src.service.knowledge.grants import delegation
 from src.service.knowledge.kb_access import resolve_kb_scope
 
 
@@ -49,8 +51,11 @@ class KnowledgeNavToolKit:
         knowledge_base_ids: Optional[List[str]] = None,
         scope_document_ids: Optional[List[str]] = None,
         documents_by_kb: Optional[dict[str, list[str]]] = None,
+        catalog_by_kb: Optional[dict[str, CatalogSelection]] = None,
         scope_kind: str = "kb",
         scope_label: Optional[str] = None,
+        scope_folder_id: Optional[str] = None,
+        include_subfolders: bool = True,
         enable_route_planner: bool = False,
     ) -> None:
         self.supplemented = supplemented_items
@@ -66,7 +71,10 @@ class KnowledgeNavToolKit:
         )
         self.scope_doc_id_set: frozenset = frozenset(self.scope_document_ids or [])
         self.documents_by_kb = documents_by_kb or {}
+        self.catalog_by_kb = catalog_by_kb or {}
         self.scope_kind = scope_kind
+        self.scope_folder_id = scope_folder_id
+        self.include_subfolders = include_subfolders
         if scope_label:
             self.scope_label = scope_label
         elif scope_kind == "folder":
@@ -165,7 +173,15 @@ class KnowledgeNavToolKit:
         set_current_tool_call_id(tool_call_id)
         unwrapped = self._unwrap_alias_in_args(args or {})
 
-        scope_msg = self._enforce_scope(name, unwrapped)
+        catalog_tool = name in {
+            "list_documents",
+            "get_knowledge_base_overview",
+            "get_document_info",
+        }
+        task = delegation.get()
+        if task:
+            await task.authorize_tool(catalog_tool)
+        scope_msg = None if catalog_tool else self._enforce_scope(name, unwrapped)
         if scope_msg is not None:
             logger.info(
                 f"工具 {name} 被 scope 守卫拦截: kind={self.scope_kind}, "
@@ -175,12 +191,23 @@ class KnowledgeNavToolKit:
 
         try:
             # 直接阅读/导航不像搜索工具那样经过 MetadataFilter，按解析后的锚点校验。
-            if self.user_id and name not in ("grep_chunks", "search_knowledge_base"):
+            if self.user_id and name not in (
+                "grep_chunks",
+                "search_knowledge_base",
+                "list_documents",
+                "get_knowledge_base_overview",
+                "get_document_info",
+            ):
                 if not self._navigation_in_scope(unwrapped):
                     return "目标资料不在本轮可读范围内，请在当前范围重新检索。"
-            return await handler(**unwrapped)
+            result = await handler(**unwrapped)
+            if task and (name in {"search_knowledge_base", "get_knowledge_base_overview"}
+                         or (name == "grep_chunks" and not unwrapped.get("document_id"))
+                         or (name == "list_documents" and not unwrapped.get("folder_id"))):
+                task.queried_scope = True
+            return result
         except TypeError as e:
-            logger.warning(f"工具 {name} 入参不匹配: {e} | args={unwrapped}")
+            logger.warning(f"工具 {name} 入参不匹配: {type(e).__name__}")
             return f"工具 {name} 入参非法: {e}"
         except Exception as e:  # noqa: BLE001
             logger.warning(f"工具 {name} 执行异常: {e}")
